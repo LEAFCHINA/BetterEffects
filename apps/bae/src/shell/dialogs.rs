@@ -162,12 +162,31 @@ pub(super) fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> 
     }
 }
 
+/// Releases Win32 mouse capture if `window` currently holds it, delivering
+/// `WM_CAPTURECHANGED` so `winit` resets its internal capture counter.
+#[cfg(windows)]
+pub(super) fn release_capture(window: &Window) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+    let Some(ours) = hwnd(window) else {
+        return;
+    };
+    // SAFETY: the window is alive and of this thread; `GetCapture` only reads thread state.
+    unsafe {
+        if GetCapture() == ours {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
 /// Has BAE's window take the pointer and the keys again. A plug-in's window that waits for an
 /// answer stops that ("modal"), and only the plug-in undoes it: not one that crashed or was
 /// ended meanwhile, after which nothing in BAE could be clicked any more, nor saved.
 #[cfg(windows)]
 pub(super) fn take_input_again(window: &Window) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        VK_XBUTTON1, VK_XBUTTON2,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
     };
@@ -176,7 +195,15 @@ pub(super) fn take_input_again(window: &Window) {
     };
     // SAFETY: the window is alive and of this thread; the others are only asked about.
     unsafe {
-        if IsWindowEnabled(ours).as_bool() {
+        let enabled = IsWindowEnabled(ours).as_bool();
+        // Avoid yanking capture mid-drag when an async plug-in answer arrives while a button is held.
+        let mouse_down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter()
+            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0);
+        if !enabled || !mouse_down {
+            release_capture(window);
+        }
+        if enabled {
             return;
         }
         // (BAE's own system dialogs do the same, for as long as they are open.)

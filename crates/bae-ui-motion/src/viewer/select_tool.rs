@@ -435,7 +435,7 @@ pub(super) fn select_all(
     if let Some(prim) = sel.prim.clone()
         && let Some(p) = paths.iter().find(|p| p.prim == prim)
     {
-        let n = p.path.vertices.len();
+        let n = p.point_count();
         let all = (0..n).all(|i| sel.indices.contains(&i));
         if is_mask(stage, &prim) {
             sel.clear();
@@ -643,8 +643,8 @@ fn vertices_in(
     prefer: Option<&PrimPath>,
 ) -> Option<(PrimPath, Vec<usize>)> {
     let inside = |p: &EditablePath| -> Vec<usize> {
-        (0..p.path.vertices.len())
-            .filter(|i| r.contains(p.screen(view, *i)))
+        (0..p.point_count())
+            .filter(|i| p.control_screen(view, *i).is_some_and(|c| r.contains(c)))
             .collect()
     };
     if let Some(p) = prefer.and_then(|pr| paths.iter().find(|p| &p.prim == pr)) {
@@ -826,6 +826,10 @@ pub(super) fn frame(
             state.free = FreeTransform::new(p, &sel);
         }
     }
+    if state.path_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.path_drag = None;
+        state.press = None;
+    }
     if state.free.as_ref().is_some_and(|f| !f.dragging())
         && ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))
     {
@@ -947,7 +951,8 @@ pub(super) fn frame(
         if tool == Tool::Selection && alt {
             let on = match path_edit::hit(&paths, &state.vertices, view, pos) {
                 Some(
-                    path_edit::Hit::Handle { path, index, .. }
+                    path_edit::Hit::WeightHandle { path, index }
+                    | path_edit::Hit::Handle { path, index, .. }
                     | path_edit::Hit::Vertex { path, index },
                 ) => Some((path, index)),
                 None => match overlay::hit(&paths, view, pos) {
@@ -969,11 +974,20 @@ pub(super) fn frame(
         // AE: a click on a mask's (or edited path's) segment selects that
         // segment, also before any of its points is selected.
         if tool == Tool::Selection
-            && let Some(overlay::PathHit::Segment { path, segment, .. }) =
+            && let Some(overlay::PathHit::Segment { path, segment, t }) =
                 overlay::hit(&paths, view, pos)
             && !dotted.contains(&paths[path].prim)
         {
-            return Press::Segment { path, segment };
+            let p = &paths[path];
+            let span = if p.is_spline() {
+                overlay::spline_span_of_baked(p, segment, t).unwrap_or(segment)
+            } else {
+                segment
+            };
+            return Press::Segment {
+                path,
+                segment: span,
+            };
         }
         if matches!(tool, Tool::Selection | Tool::Rotation) {
             let quads = group_quads(state);
@@ -1086,7 +1100,7 @@ pub(super) fn frame(
                     select_masks(stage, &mut session.lock(), &[prim], shift);
                 } else {
                     target_path(stage, &mut session.lock(), &prim);
-                    state.vertices.indices = (0..paths[*path].path.vertices.len()).collect();
+                    state.vertices.indices = (0..paths[*path].point_count()).collect();
                     state.vertices.prim = Some(prim);
                 }
             }
@@ -1110,8 +1124,8 @@ pub(super) fn frame(
                     deselect_masks(stage, &mut session.lock());
                 }
                 let p = &paths[*path];
-                let n = p.path.vertices.len().max(1);
-                let pair = [*segment, (*segment + 1) % n];
+                let n = p.point_count().max(1);
+                let pair = [segment % n, (segment + 1) % n];
                 if state.vertices.prim.as_ref() != Some(&p.prim) || !shift {
                     state.vertices.prim = Some(p.prim.clone());
                     if !pair.iter().all(|i| state.vertices.indices.contains(i)) || !shift {
@@ -1169,10 +1183,10 @@ pub(super) fn frame(
             }
             Press::Segment { path, segment } if whole(path) => {
                 deselect_masks(stage, &mut s);
-                let n = paths[path].path.vertices.len().max(1);
+                let n = paths[path].point_count().max(1);
                 state.vertices = VertexSelection {
                     prim: Some(paths[path].prim.clone()),
-                    indices: vec![segment, (segment + 1) % n],
+                    indices: vec![segment % n, (segment + 1) % n],
                     masks: Vec::new(),
                 };
             }
@@ -1256,7 +1270,8 @@ pub(super) fn frame(
                     Press::Path(h) => h,
                     _ => unreachable!(),
                 };
-                let (path_edit::Hit::Handle { path: pi, .. }
+                let (path_edit::Hit::WeightHandle { path: pi, .. }
+                | path_edit::Hit::Handle { path: pi, .. }
                 | path_edit::Hit::Vertex { path: pi, .. }) = h;
                 // (The composition's guides are not the layer's.)
                 let lines = match alone {
@@ -1271,6 +1286,7 @@ pub(super) fn frame(
                 let reach = f64::from(transform::SNAP_DISTANCE / view.scale.max(1e-6));
                 state.path_drag = Some(
                     PathDrag::new(paths[pi].clone(), h, &state.vertices, at)
+                        .with_weight_scale(view.scale)
                         .with_lines(lines, reach)
                         .with_others(whole_paths(&paths, &state.vertices)),
                 );
@@ -1732,6 +1748,9 @@ pub(super) fn frame(
     if let Some(f) = &state.free {
         if let Some(p) = shown.iter_mut().find(|p| p.prim == f.prim) {
             p.path = f.preview().clone();
+            if let Some(ctrl) = f.preview_spline() {
+                p.spline = Some(ctrl.clone());
+            }
         }
         f.paint(painter, view);
     }

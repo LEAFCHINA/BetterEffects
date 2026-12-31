@@ -455,6 +455,42 @@ impl AppModule for MotionUiModule {
                 }
             }
         });
+        for (offset, (id, title, mode)) in [
+            (
+                0,
+                (
+                    path_menu::SPLINE_BEZIER,
+                    "Bezier",
+                    bae_motion::spline::SplineMode::Bezier,
+                ),
+            ),
+            (
+                1,
+                (
+                    path_menu::SPLINE_BSPLINE,
+                    "Nuke B-Spline",
+                    bae_motion::spline::SplineMode::BSpline,
+                ),
+            ),
+            (
+                2,
+                (
+                    path_menu::SPLINE_XSPLINE,
+                    "Mocha X-Spline",
+                    bae_motion::spline::SplineMode::XSpline,
+                ),
+            ),
+        ] {
+            let spec = MenuItemSpec::new(&["Layer", "Mask and Shape Path"], title, id)
+                .workspace(menus::WORKSPACE)
+                .at(vec![
+                    bae_ui::menu::MenuPos::new(i32::MAX, i32::MAX),
+                    bae_ui::menu::MenuPos::new(100, offset),
+                ])
+                .enabled_when(path_menu::any_target)
+                .checked_when(move |cx| path_menu::all_spline_mode(cx, mode));
+            let _ = app.register(id, spec);
+        }
         // Plug-in effects load after startup (AE plug-ins in the background):
         // the Effect menu follows the effect registry.
         let defs = app.registry::<bae_model::EffectDef>();

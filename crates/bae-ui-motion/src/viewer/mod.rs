@@ -2923,6 +2923,7 @@ impl Panel for CompositionViewer {
             effective,
             &painter,
             None,
+            &mut self.select.vertices,
         );
         // Each point of the Pen and each press of a shape tool turn Toggle Mask and Shape
         // Path Visibility on, also when it was turned off by hand in between; a tool taken or

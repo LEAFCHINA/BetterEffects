@@ -2,9 +2,10 @@
 
 use bae_anim::EvaluatedComp;
 use bae_anim::glam::{DMat4, DVec2, DVec3};
-use bae_model::{BezierPath, PrimPath, Stage, Value};
+use bae_model::{BezierPath, PrimPath, Stage, Time, Value};
 use bae_motion::query;
-use egui::{Color32, Painter, Pos2, Shape, Stroke};
+use bae_motion::spline::{SplineControl, SplineMode, SplinePoint};
+use egui::{Color32, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
 
 use crate::render::View;
 
@@ -93,20 +94,46 @@ pub(crate) fn path_shapes(path: &BezierPath, m: &DMat4, view: &View, stroke: Str
     if path.closed {
         points.pop();
     }
+    stroke_polyline(points, path.closed, stroke)
+}
+
+/// Stroke a polyline while splitting at sharp corners so `epaint`'s unclamped miter joins
+/// never spike across the viewport.
+pub(super) fn stroke_polyline(points: Vec<Pos2>, closed: bool, stroke: Stroke) -> Vec<Shape> {
+    let mut clean: Vec<Pos2> = Vec::with_capacity(points.len());
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        if clean.last().is_none_or(|prev| prev.distance_sq(p) > 1e-6) {
+            clean.push(p);
+        }
+    }
+    if closed {
+        while clean.len() > 1 && clean.last().unwrap().distance_sq(clean[0]) <= 1e-6 {
+            clean.pop();
+        }
+    }
+    let n = clean.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    if n == 2 {
+        return vec![Shape::line(clean, stroke)];
+    }
     // The corners of a line are pointed, and the point of a sharp one is far off: a line ends
     // there and another begins.
-    let n = points.len();
     let sharp = |&k: &usize| {
-        let [a, b, c] = [k + n - 1, k, k + 1].map(|k| points[k % n]);
+        let [a, b, c] = [k + n - 1, k, k + 1].map(|k| clean[k % n]);
         (b - a).dot(c - b) < 0.0
     };
-    let mut ends: Vec<usize> = match path.closed {
+    let mut ends: Vec<usize> = match closed {
         true => (0..n).filter(sharp).collect(),
-        false => (1..n.max(2) - 1).filter(sharp).collect(),
+        false => (1..n - 1).filter(sharp).collect(),
     };
-    match (path.closed, ends.first().copied()) {
-        (true, None) => return vec![Shape::closed_line(points, stroke)],
-        (false, None) => return vec![Shape::line(points, stroke)],
+    match (closed, ends.first().copied()) {
+        (true, None) => return vec![Shape::closed_line(clean, stroke)],
+        (false, None) => return vec![Shape::line(clean, stroke)],
         // Around to where the first begins.
         (true, Some(first)) => ends.push(first + n),
         (false, Some(_)) => {
@@ -114,8 +141,8 @@ pub(crate) fn path_shapes(path: &BezierPath, m: &DMat4, view: &View, stroke: Str
             ends.push(n - 1);
         }
     }
-    let line = |from: usize, to: usize| (from..=to).map(|k| points[k % n]).collect();
-    (ends.windows(2))
+    let line = |from: usize, to: usize| (from..=to).map(|k| clean[k % n]).collect();
+    ends.windows(2)
         .map(|e| Shape::line(line(e[0], e[1]), stroke))
         .collect()
 }
@@ -238,6 +265,13 @@ pub(super) fn masks(
     }
 }
 
+/// Screen points per unit spline weight along the weight handle direction.
+pub(super) const WEIGHT_HANDLE_LEN: f32 = 36.0;
+/// Weight magnitude below which a spline control point is drawn and treated as a hard corner.
+pub(super) const CORNER_EPS: f64 = 1e-4;
+/// Minimum screen offset before a spline weight handle can be grabbed separately from its point.
+pub(super) const WEIGHT_HANDLE_MIN_PX: f32 = 4.0;
+
 /// A path the pen and vertex tools can edit: a mask of a selected layer, or a
 /// Bezier Path in a selected shape layer.
 #[derive(Clone, Debug)]
@@ -249,11 +283,54 @@ pub(crate) struct EditablePath {
     /// Path space → comp space.
     pub to_comp: DMat4,
     pub color: Color32,
+    /// Active spline solver mode (`Bezier` for standard AE paths).
+    pub spline_mode: SplineMode,
+    /// Control polygon when `spline_mode` is B-Spline or X-Spline.
+    pub spline: Option<SplineControl>,
+    /// Layer key time used when reading `spline` from the stage.
+    pub spline_time: Option<Time>,
 }
 
 impl EditablePath {
+    /// Whether this path is authored as a B-Spline or X-Spline with control data.
+    pub fn is_spline(&self) -> bool {
+        self.spline_mode != SplineMode::Bezier && self.spline.is_some()
+    }
+
+    /// Number of editable points (control points for splines, vertices for Beziers).
+    pub fn point_count(&self) -> usize {
+        if self.is_spline() {
+            self.spline.as_ref().map_or(0, |c| c.points.len())
+        } else {
+            self.path.vertices.len()
+        }
+    }
+
+    /// Screen position of a Bezier vertex.
     pub fn screen(&self, view: &View, i: usize) -> Pos2 {
         to_screen(view, &self.to_comp, self.path.vertices[i])
+    }
+
+    /// Screen position of editable point `i` (control point for splines, vertex for Beziers).
+    pub fn control_screen(&self, view: &View, i: usize) -> Option<Pos2> {
+        if self.is_spline() {
+            self.spline
+                .as_ref()?
+                .points
+                .get(i)
+                .map(|pt| to_screen(view, &self.to_comp, pt.pos))
+        } else {
+            self.path
+                .vertices
+                .get(i)
+                .map(|v| to_screen(view, &self.to_comp, *v))
+        }
+    }
+
+    /// Bake `control` with this path's solver mode while remapping existing feather points.
+    pub fn bake_spline(&self, control: &SplineControl) -> BezierPath {
+        let baked = bae_motion::spline::bake_to_bezier(self.spline_mode, control);
+        bae_motion::spline::remap_feathers(&self.path, &baked)
     }
 
     /// Comp space → path space.
@@ -264,6 +341,22 @@ impl EditablePath {
             .project_point3(DVec3::new(p.x, p.y, 0.0));
         [v.x, v.y]
     }
+}
+
+fn spline_fields(
+    stage: &Stage,
+    prim: &PrimPath,
+    comp_time: Time,
+    evaluated: &BezierPath,
+) -> (SplineMode, Option<SplineControl>, Option<Time>) {
+    let mode = bae_motion::spline::spline_mode(stage, prim);
+    if mode == SplineMode::Bezier {
+        return (SplineMode::Bezier, None, None);
+    }
+    let key_time = query::to_key_time(stage, prim, comp_time);
+    let control = bae_motion::spline::read_control(stage, prim, Some(key_time))
+        .map(|c| bae_motion::spline::sync_control_to_path(mode, &c, evaluated));
+    (mode, control, Some(key_time))
 }
 
 /// Editable paths of the selected layers, topmost layer first: masks, then
@@ -282,11 +375,16 @@ pub(crate) fn editable_paths(
         for m in l.masks.iter().filter(|m| {
             crate::masks::shown(stage, &l.path, &m.path) && !crate::masks::locked(stage, &m.path)
         }) {
+            let (spline_mode, spline, spline_time) =
+                spline_fields(stage, &m.path, comp.time, &m.shape);
             out.push(EditablePath {
                 prim: m.path.clone(),
                 path: m.shape.clone(),
                 to_comp: mask_matrix(comp, l, view),
                 color: mask_color(stage, &m.path),
+                spline_mode,
+                spline,
+                spline_time,
             });
         }
         if let Some(prefs) = shapes
@@ -298,7 +396,13 @@ pub(crate) fn editable_paths(
                 .and_then(|v| v.as_f64())
                 .map_or(8, |v| v as usize);
             let color = prefs.handle_color(bae_ui::theme::label_color(label));
-            shape_paths(&l.contents, &l.world_matrix, color, &mut out);
+            shape_paths_with_spline(
+                Some((stage, comp.time)),
+                &l.contents,
+                &l.world_matrix,
+                color,
+                &mut out,
+            );
         }
     }
     out
@@ -310,33 +414,323 @@ pub(super) fn shape_paths(
     color: Color32,
     out: &mut Vec<EditablePath>,
 ) {
+    shape_paths_with_spline(None, items, m, color, out);
+}
+
+fn shape_paths_with_spline(
+    stage_ctx: Option<(&Stage, Time)>,
+    items: &[bae_anim::EvaluatedPrim],
+    m: &DMat4,
+    color: Color32,
+    out: &mut Vec<EditablePath>,
+) {
     use bae_model::PrimType;
     for item in items {
         match item.prim_type.as_ref() {
             Some(t) if *t == PrimType::PATH => {
                 if let Some(Value::Bezier(b)) = item.get("path") {
+                    let (spline_mode, spline, spline_time) = match stage_ctx {
+                        Some((stage, comp_time)) => spline_fields(stage, &item.path, comp_time, b),
+                        None => (SplineMode::Bezier, None, None),
+                    };
                     out.push(EditablePath {
                         prim: item.path.clone(),
                         path: BezierPath::clone(b),
                         to_comp: *m,
                         color,
+                        spline_mode,
+                        spline,
+                        spline_time,
                     });
                 }
             }
             Some(t) if *t == PrimType::SHAPE_GROUP => {
                 let gm = *m * crate::render::group_matrix(item);
-                shape_paths(&item.children, &gm, color, out);
+                shape_paths_with_spline(stage_ctx, &item.children, &gm, color, out);
             }
             // A group's `contents` folder (or an untyped container).
-            Some(t) if *t == PrimType::FOLDER => shape_paths(&item.children, m, color, out),
+            Some(t) if *t == PrimType::FOLDER => {
+                shape_paths_with_spline(stage_ctx, &item.children, m, color, out)
+            }
             Some(_) => {}
-            None => shape_paths(&item.children, m, color, out),
+            None => shape_paths_with_spline(stage_ctx, &item.children, m, color, out),
         }
     }
 }
 
-/// Vertex squares (AE: hollow; `filled` ones are selected).
+pub(super) fn dashed_segment(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = d / len;
+    let step = dash + gap;
+    let mut t = 0.0;
+    while t < len {
+        let end = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * end], stroke);
+        t += step;
+    }
+}
+
+/// Draw the translucent dashed control cage of a B-Spline or X-Spline.
+pub(super) fn paint_spline_cage(
+    painter: &Painter,
+    view: &View,
+    control: &SplineControl,
+    to_comp: &DMat4,
+    color: Color32,
+) {
+    let n = control.points.len();
+    if n < 2 {
+        return;
+    }
+    let stroke = Stroke::new(1.0, color.gamma_multiply(0.55));
+    let segments = if control.closed { n } else { n - 1 };
+    for i in 0..segments {
+        let j = (i + 1) % n;
+        let a = to_screen(view, to_comp, control.points[i].pos);
+        let b = to_screen(view, to_comp, control.points[j].pos);
+        dashed_segment(painter, a, b, stroke, 4.0, 3.0);
+    }
+}
+
+/// Draw one spline control point: circle for smooth weights, diamond for hard corners (`|w| < 1e-4`).
+pub(super) fn paint_spline_point(
+    painter: &Painter,
+    view: &View,
+    to_comp: &DMat4,
+    pt: SplinePoint,
+    selected: bool,
+    is_first: bool,
+    color: Color32,
+) {
+    let c = to_screen(view, to_comp, pt.pos);
+    let r = (view.point / 2.0 + 1.0).max(3.5);
+    let stroke = Stroke::new(1.25, color);
+    if pt.weight.abs() < CORNER_EPS {
+        let pts = vec![
+            pos2(c.x, c.y - r),
+            pos2(c.x + r, c.y),
+            pos2(c.x, c.y + r),
+            pos2(c.x - r, c.y),
+        ];
+        let fill = if selected {
+            color
+        } else {
+            Color32::from_black_alpha(160)
+        };
+        let outline = if selected { Stroke::NONE } else { stroke };
+        painter.add(Shape::convex_polygon(pts, fill, outline));
+    } else if selected {
+        painter.circle_filled(c, r, color);
+    } else {
+        painter.circle_filled(c, r, Color32::from_black_alpha(160));
+        painter.circle_stroke(c, r, stroke);
+    }
+    if is_first {
+        painter.circle_stroke(c, r + 2.5, Stroke::new(1.0, color));
+    }
+}
+
+/// Draw all control points of a spline control polygon.
+pub(super) fn paint_spline_points(
+    painter: &Painter,
+    view: &View,
+    control: &SplineControl,
+    to_comp: &DMat4,
+    color: Color32,
+    selected: Option<usize>,
+) {
+    for (i, pt) in control.points.iter().enumerate() {
+        paint_spline_point(
+            painter,
+            view,
+            to_comp,
+            *pt,
+            selected == Some(i),
+            i == 0,
+            color,
+        );
+    }
+}
+
+/// Unit screen-space direction of control point `index`'s weight handle.
+pub(super) fn weight_handle_screen_dir(
+    view: &View,
+    to_comp: &DMat4,
+    control: &SplineControl,
+    index: usize,
+) -> Vec2 {
+    let Some(pt) = control.points.get(index) else {
+        return vec2(0.0, -1.0);
+    };
+    let dir = bae_motion::spline::weight_handle_dir(control, index);
+    let vs = to_screen(view, to_comp, pt.pos);
+    let ahead = to_screen(
+        view,
+        to_comp,
+        [pt.pos[0] + dir[0] * 10.0, pt.pos[1] + dir[1] * 10.0],
+    );
+    let delta = ahead - vs;
+    if delta.length() > 1e-4 {
+        delta / delta.length()
+    } else {
+        vec2(0.0, -1.0)
+    }
+}
+
+/// Screen anchor and handle tip `(vertex, tip)` of a spline control point's weight handle.
+/// Returns `None` for open spline endpoints whose effective weight is pinned to zero.
+pub(super) fn weight_handle_screen(
+    view: &View,
+    to_comp: &DMat4,
+    control: &SplineControl,
+    index: usize,
+) -> Option<(Pos2, Pos2)> {
+    let n = control.points.len();
+    if index >= n || (!control.closed && (index == 0 || index + 1 == n)) {
+        return None;
+    }
+    let pt = control.points[index];
+    let vs = to_screen(view, to_comp, pt.pos);
+    let sdir = weight_handle_screen_dir(view, to_comp, control, index);
+    let tip = vs + sdir * (pt.weight as f32 * WEIGHT_HANDLE_LEN);
+    Some((vs, tip))
+}
+
+/// Draw the weight handle (line + end dot in `theme::color::ACCENT`) for a selected control point.
+pub(super) fn paint_weight_handle(
+    painter: &Painter,
+    view: &View,
+    to_comp: &DMat4,
+    control: &SplineControl,
+    index: usize,
+) {
+    let Some((vs, tip)) = weight_handle_screen(view, to_comp, control, index) else {
+        return;
+    };
+    if control.points[index].weight.abs() < CORNER_EPS {
+        return;
+    }
+    let accent = bae_ui::theme::color::ACCENT;
+    painter.line_segment([vs, tip], Stroke::new(1.25, accent));
+    painter.circle_filled(tip, (view.point / 2.0 + 0.5).max(3.0), accent);
+}
+
+/// Draw a temporary weight indicator for an open spline endpoint while the Pen is dragging its stored weight.
+pub(super) fn paint_open_weight_indicator(
+    painter: &Painter,
+    view: &View,
+    to_comp: &DMat4,
+    control: &SplineControl,
+    index: usize,
+) {
+    let Some(pt) = control.points.get(index) else {
+        return;
+    };
+    if control.closed || pt.weight.abs() < CORNER_EPS {
+        return;
+    }
+    let vs = to_screen(view, to_comp, pt.pos);
+    let sdir = weight_handle_screen_dir(view, to_comp, control, index);
+    let tip = vs + sdir * (pt.weight as f32 * WEIGHT_HANDLE_LEN);
+    let accent = bae_ui::theme::color::ACCENT.gamma_multiply(0.8);
+    dashed_segment(painter, vs, tip, Stroke::new(1.25, accent), 3.0, 2.0);
+    painter.circle_stroke(
+        tip,
+        (view.point / 2.0 + 0.5).max(3.0),
+        Stroke::new(1.25, accent),
+    );
+}
+
+/// Map a hit `(segment, t)` on a baked spline path back to its owning control span index `k`.
+pub(super) fn spline_span_of_baked(p: &EditablePath, segment: usize, t: f64) -> Option<usize> {
+    let ctrl = p.spline.as_ref()?;
+    let n = ctrl.points.len();
+    if n == 0 || !p.path.is_consistent() {
+        return None;
+    }
+    let span_count = if ctrl.closed { n } else { n.saturating_sub(1) };
+    if span_count == 0 {
+        return Some(0);
+    }
+    let pos = bae_motion::path::point_at(&p.path, segment, t);
+    let span = match p.spline_mode {
+        SplineMode::BSpline | SplineMode::Bezier => segment.min(span_count - 1),
+        SplineMode::XSpline => {
+            let idx = |i: isize| -> usize {
+                if ctrl.closed {
+                    i.rem_euclid(n as isize) as usize
+                } else {
+                    i.clamp(0, (n - 1) as isize) as usize
+                }
+            };
+            let mut best = (0usize, f64::INFINITY);
+            for k in 0..span_count {
+                let ki = k as isize;
+                let (i0, i1, i2, i3) = (idx(ki - 1), idx(ki), idx(ki + 1), idx(ki + 2));
+                let s0 = if !ctrl.closed && i1 == 0 {
+                    0.0
+                } else {
+                    ctrl.points[i1].weight
+                };
+                let s1 = if !ctrl.closed && i2 == n - 1 {
+                    0.0
+                } else {
+                    ctrl.points[i2].weight
+                };
+                for sample in 0..=16 {
+                    let u = sample as f64 / 16.0;
+                    let q = bae_motion::spline::eval_xspline_span(
+                        ctrl.points[i0].pos,
+                        ctrl.points[i1].pos,
+                        ctrl.points[i2].pos,
+                        ctrl.points[i3].pos,
+                        s0,
+                        s1,
+                        u,
+                    );
+                    let dist = (q[0] - pos[0]).hypot(q[1] - pos[1]);
+                    if dist < best.1 {
+                        best = (k, dist);
+                    }
+                }
+            }
+            best.0
+        }
+    };
+    Some(span)
+}
+
+/// Determine `(after_index, local_pos)` when inserting a control point onto baked segment `segment` at `t`.
+pub(super) fn spline_insert_after(
+    p: &EditablePath,
+    segment: usize,
+    t: f64,
+) -> Option<(usize, [f64; 2])> {
+    let span = spline_span_of_baked(p, segment, t)?;
+    let pos = bae_motion::path::point_at(&p.path, segment, t);
+    Some((span, pos))
+}
+
+/// Vertex squares (AE: hollow; `filled` ones are selected), or spline control cage and points.
 pub(super) fn vertices(painter: &Painter, view: &View, p: &EditablePath, filled: Option<usize>) {
+    if p.is_spline()
+        && let Some(ctrl) = &p.spline
+    {
+        paint_spline_cage(painter, view, ctrl, &p.to_comp, p.color);
+        paint_spline_points(painter, view, ctrl, &p.to_comp, p.color, filled);
+        return;
+    }
     for i in 0..p.path.vertices.len() {
         let r = egui::Rect::from_center_size(p.screen(view, i), egui::vec2(view.point, view.point));
         if filled == Some(i) {
@@ -362,8 +756,10 @@ const SEGMENT_PICK: f32 = 4.0;
 /// The vertex (first) or segment of `paths` under `pos`.
 pub(crate) fn hit(paths: &[EditablePath], view: &View, pos: Pos2) -> Option<PathHit> {
     for (pi, p) in paths.iter().enumerate() {
-        for i in 0..p.path.vertices.len() {
-            if p.screen(view, i).distance(pos) <= VERTEX_PICK {
+        for i in 0..p.point_count() {
+            if let Some(pt) = p.control_screen(view, i)
+                && pt.distance(pos) <= VERTEX_PICK
+            {
                 return Some(PathHit::Vertex { path: pi, index: i });
             }
         }

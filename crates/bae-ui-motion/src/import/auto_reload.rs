@@ -177,10 +177,7 @@ fn run(scans: mpsc::Receiver<Scan>, complete: mpsc::Sender<Batch>) {
     let mut unreadable = HashMap::<PathBuf, (u64, Option<i64>)>::new();
     for scan in scans {
         let assets = match &scan.project {
-            Some(path) => match bae_render::AssetFiles::for_location(path, vec![]) {
-                Ok(assets) => assets,
-                Err(_) => bae_render::AssetFiles::beside(path),
-            },
+            Some(path) => bae_render::AssetFiles::open(Some(path)),
             None => bae_render::AssetFiles::new(None),
         };
         let mut next = Stamps::new();

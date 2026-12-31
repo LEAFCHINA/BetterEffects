@@ -797,6 +797,15 @@ pub(crate) fn choose_luts(
     loaded: &mut std::collections::HashMap<String, Option<AttrSpec>>,
 ) -> Vec<String> {
     let mut luts = Vec::new();
+    let embedded_slots: Vec<bool> = bytes(attrs, 98)
+        .map(|raw| {
+            bae_color::lutfile::ae_embedded_luts(raw)
+                .into_iter()
+                .map(|e| e.is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut input_needs_embedded = false;
     for ((ids, name, path), file) in MENUS.into_iter().zip(FILES) {
         let options = match def.param(ids[0]).map(|p| &p.kind) {
             Some(ParamKind::Popup { options }) => options.as_slice(),
@@ -815,11 +824,16 @@ pub(crate) fn choose_luts(
         );
         if chosen != CUSTOM {
             attrs.remove(&param_attr(name));
-            if ids[0] == 5 && chosen > 4 && bae_color::lutfile::camera_lut(&lut).is_some() {
+            let found_preset = match ids[0] {
+                5 => chosen > 4 && bae_color::lutfile::camera_lut(&lut).is_some(),
+                25 => chosen > 4 && bae_color::lutfile::look_lut(&lut).is_some(),
+                _ => false,
+            };
+            if found_preset {
                 continue;
             }
         }
-        let own = at.filter(|_| named.is_none()).and_then(|at| {
+        let own = if let Some(at) = at.filter(|_| named.is_none()) {
             loaded
                 .entry(at.clone())
                 .or_insert_with(|| {
@@ -835,12 +849,48 @@ pub(crate) fn choose_luts(
                     .map(|bytes| AttrSpec::with_value(Value::Bytes(bytes.into())))
                 })
                 .clone()
-        });
+        } else if chosen == CUSTOM
+            && let Some(n) = named.as_deref()
+        {
+            let key = format!("name:{n}");
+            loaded
+                .entry(key)
+                .or_insert_with(|| {
+                    let cube = format!("{n}.cube");
+                    let itx = format!("{n}.itx");
+                    [
+                        folder(project).join(&cube),
+                        folder(project).join(&itx),
+                        project.with_file_name(&cube),
+                        project.with_file_name(&itx),
+                    ]
+                    .iter()
+                    .find_map(|p| bae_color::lutfile::embed(p).ok())
+                    .map(|bytes| AttrSpec::with_value(Value::Bytes(bytes.into())))
+                })
+                .clone()
+        } else {
+            None
+        };
         match own {
             Some(own) => {
                 attrs.insert(param_attr(file).into(), own);
             }
-            None => luts.push(lut),
+            None => {
+                let has_embedded = match (ids[0], embedded_slots.len()) {
+                    (_, 0) => false,
+                    (5, _) => embedded_slots[0],
+                    (25, 1) => !input_needs_embedded && embedded_slots[0],
+                    (25, _) => embedded_slots[1],
+                    _ => false,
+                };
+                if ids[0] == 5 {
+                    input_needs_embedded = has_embedded;
+                }
+                if !has_embedded {
+                    luts.push(lut);
+                }
+            }
         }
     }
     luts
@@ -935,5 +985,153 @@ impl Place {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bae_model::effect::ParamFlags;
+
+    fn make_itx3(flags: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + 8 * 12);
+        out.extend_from_slice(b"ITX3");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..8 * 3 {
+            out.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+        out
+    }
+
+    fn ae_blob(records: &[&[u8]]) -> AttrSpec {
+        let mut out = Vec::new();
+        for (i, payload) in records.iter().enumerate() {
+            out.extend_from_slice(&[i as u8 + 1; 16]);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        AttrSpec::with_value(Value::Bytes(out.into()))
+    }
+
+    fn lumetri_def() -> EffectDef {
+        let popup = |id: u32| bae_model::effect::EffectParamDef {
+            id,
+            name: String::new(),
+            match_name: None,
+            kind: ParamKind::Popup {
+                options: vec![
+                    "None".into(),
+                    "[Custom]".into(),
+                    "Browse...".into(),
+                    "(-".into(),
+                ],
+            },
+            default: None,
+            flags: ParamFlags::default(),
+        };
+        EffectDef {
+            match_name: EFFECT.into(),
+            name: "Lumetri Color".into(),
+            category: "Color Correction".into(),
+            plugin: None,
+            params: vec![popup(5), popup(25)],
+            thread_safe: true,
+            gpu: true,
+        }
+    }
+
+    #[test]
+    fn choose_luts_uses_embedded_itx3_without_warning_or_copying_into_0125() {
+        let def = lumetri_def();
+        let valid = make_itx3(0);
+        let flagged = make_itx3(1);
+        let project = Path::new("/nonexistent/project.aep");
+
+        // Pattern A: param:0095 name with valid param:0098 suppresses missing warning.
+        let mut attrs = Attrs::new();
+        attrs.insert(
+            param_attr(95).into(),
+            AttrSpec::with_value(as_text("ARRI_LogC4")),
+        );
+        attrs.insert(param_attr(98).into(), ae_blob(&[&valid]));
+        let missing = choose_luts(&mut attrs, &def, project, &mut Default::default());
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(!attrs.contains_key(&param_attr(125)));
+        assert!(attrs.contains_key(&param_attr(98)));
+        assert!(attrs.contains_key(&param_attr(95)));
+
+        // Pattern B: missing macOS path in param:0004 with valid param:0098 suppresses warning.
+        let mut attrs = Attrs::new();
+        attrs.insert(
+            param_attr(4).into(),
+            AttrSpec::with_value(as_text("/Volumes/T7/missing.cube")),
+        );
+        attrs.insert(param_attr(98).into(), ae_blob(&[&valid]));
+        let missing = choose_luts(&mut attrs, &def, project, &mut Default::default());
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(!attrs.contains_key(&param_attr(125)));
+
+        // place_luts leaves param:0098/0004 untouched and emits no stray .cube files.
+        let mut doc = Interchange::new(crate::format::Generator {
+            name: "test".into(),
+            version: String::new(),
+        });
+        let mut fx_attrs = attrs.clone();
+        fx_attrs.insert(
+            "match_name".into(),
+            AttrSpec::with_value(Value::String(EFFECT.into())),
+        );
+        doc.prims.push(PrimTree {
+            name: "Lumetri".into(),
+            spec: PrimSpec {
+                attrs: fx_attrs,
+                ..Default::default()
+            },
+            children: Vec::new(),
+        });
+        let files = place_luts(&mut doc, project);
+        assert!(files.is_empty());
+        assert!(doc.prims[0].spec.attrs.contains_key(&param_attr(98)));
+        assert!(doc.prims[0].spec.attrs.contains_key(&param_attr(4)));
+
+        // Absent or flagged (encrypted) param:0098 still reports missing LUT.
+        let mut no_98 = Attrs::new();
+        no_98.insert(
+            param_attr(95).into(),
+            AttrSpec::with_value(as_text("Missing")),
+        );
+        assert_eq!(
+            choose_luts(&mut no_98, &def, project, &mut Default::default()),
+            vec!["Missing"]
+        );
+
+        let mut enc_98 = Attrs::new();
+        enc_98.insert(param_attr(95).into(), AttrSpec::with_value(as_text("Enc")));
+        enc_98.insert(param_attr(98).into(), ae_blob(&[&flagged]));
+        assert_eq!(
+            choose_luts(&mut enc_98, &def, project, &mut Default::default()),
+            vec!["Enc"]
+        );
+
+        // Single valid entry covers Input only; Look still reports missing.
+        let mut both = Attrs::new();
+        both.insert(
+            param_attr(95).into(),
+            AttrSpec::with_value(as_text("InLut")),
+        );
+        both.insert(
+            param_attr(96).into(),
+            AttrSpec::with_value(as_text("LookLut")),
+        );
+        both.insert(param_attr(98).into(), ae_blob(&[&valid]));
+        assert_eq!(
+            choose_luts(&mut both, &def, project, &mut Default::default()),
+            vec!["LookLut"]
+        );
     }
 }

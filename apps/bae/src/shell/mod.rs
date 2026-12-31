@@ -3633,6 +3633,12 @@ impl Shell {
                 }
             }
         }
+        drop(floats);
+        // `ReleaseCapture` synchronously dispatches `WM_CAPTURECHANGED`, so release the borrow first.
+        #[cfg(windows)]
+        if matches!(event, WindowEvent::Focused(false)) {
+            dialogs::release_capture(&window);
+        }
     }
 
     /// The main window was asked to close: a floating panel drawn in it goes instead, where that
@@ -6044,6 +6050,14 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.dragging = state.is_pressed();
                 bae_gpu::warm_up::note_input();
             }
+            WindowEvent::Focused(false) => {
+                if self.pressed_in.is_none() || self.pressed_in == Some(id) {
+                    self.dragging = false;
+                }
+                if self.pressed_in == Some(id) {
+                    self.pressed_in = None;
+                }
+            }
             WindowEvent::CursorMoved { .. } if !self.dragging => {}
             WindowEvent::KeyboardInput { .. }
             | WindowEvent::MouseWheel { .. }
@@ -6145,6 +6159,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::Focused(true) => {
                 self.workspace.window_focused();
                 view.window.request_redraw();
+            }
+            WindowEvent::Focused(false) => {
+                #[cfg(windows)]
+                dialogs::release_capture(&view.window);
             }
             _ => {}
         }

@@ -171,6 +171,7 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("Toggle Hold Keyframe", "切换定格关键帧"),
     ("Linear", "线性"),
     ("Bezier", "贝塞尔曲线"),
+    ("Edit Spline", "编辑样条"),
     ("Hold", "定格"),
     ("Keyframe Interpolation", "关键帧插值"),
     // Pixel unit after numbers (AE zh_CN unitsText, #197).

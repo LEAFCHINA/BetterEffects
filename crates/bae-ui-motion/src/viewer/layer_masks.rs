@@ -140,6 +140,7 @@ impl LayerMasks {
             tool,
             &painter,
             on,
+            &mut self.select.vertices,
         );
         feather_tool::frame(
             &mut self.feather,

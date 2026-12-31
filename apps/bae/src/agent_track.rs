@@ -53,7 +53,7 @@ enum Work {
     },
     Masks {
         runs: Vec<worker::Job>,
-        frames: BTreeMap<Time, (Vec<(PrimPath, BezierPath)>, f64)>,
+        frames: BTreeMap<Time, (Vec<mask::TrackedMask>, f64)>,
     },
     Picture {
         run: worker::Job,

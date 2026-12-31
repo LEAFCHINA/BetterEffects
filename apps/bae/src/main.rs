@@ -100,6 +100,8 @@ pub fn main() -> ExitCode {
     };
     // Where footage is on this computer, which projects do not say.
     bae_model::asset::keep_in(&dirs.state.join("footage-places"));
+    // Machine-local footage path mappings and search roots (never synced into projects).
+    bae_model::asset::use_local_paths(&dirs.config.join("local-paths.json"));
     bae_aex::register_camera_luts();
     let mut builder = AppBuilder::new();
     builder.insert_resource(dirs.clone());

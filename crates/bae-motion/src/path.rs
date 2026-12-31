@@ -87,7 +87,7 @@ pub fn point_at(p: &BezierPath, seg: usize, t: f64) -> P {
 const STEPS: usize = 32;
 
 /// The outline as a polyline: (point, arc length from vertex 0, path parameter).
-fn polyline(p: &BezierPath) -> Vec<(P, f64, f64)> {
+pub(crate) fn polyline(p: &BezierPath) -> Vec<(P, f64, f64)> {
     let mut out = Vec::new();
     let segs = segment_count(p);
     if segs == 0 {
@@ -308,7 +308,7 @@ pub fn roto_bezier(p: &BezierPath) -> BezierPath {
 }
 
 /// The editable path prim at `path`: a mask or a shape Path.
-fn require_path_prim(tx: &Transaction<'_>, path: &PrimPath) -> Result<(), CommandError> {
+pub(crate) fn require_path_prim(tx: &Transaction<'_>, path: &PrimPath) -> Result<(), CommandError> {
     let ty = tx
         .stage()
         .prim(path)
@@ -625,6 +625,8 @@ pub enum WholeEdit {
     RotoBezier { on: bool },
     /// ▸ Set First Vertex.
     FirstVertex { index: usize },
+    /// Switch the spline solver mode (`bezier`, `b_spline`, or `x_spline`).
+    SplineMode { mode: crate::spline::SplineMode },
 }
 
 pub struct EditWhole;
@@ -642,7 +644,7 @@ impl Command for EditWhole {
     type Output = ();
     const ID: &'static str = "path.edit_whole";
     const TITLE: &'static str = "Mask and Shape Path";
-    const DESCRIPTION: &'static str = "Layer > Mask and Shape Path on whole masks or shape Paths, in every keyframe: open or close them (`closed`), switch RotoBezier (automatic tangents), or set the first vertex (`first_vertex`, by index).";
+    const DESCRIPTION: &'static str = "Layer > Mask and Shape Path on whole masks or shape Paths, in every keyframe: open or close them (`closed`), switch RotoBezier (automatic tangents), set the first vertex (`first_vertex`, by index), or switch spline solver mode (`spline_mode`).";
 
     fn run(&self, tx: &mut Transaction<'_>, p: Self::Params) -> Result<(), CommandError> {
         if p.paths.is_empty() {
@@ -653,17 +655,44 @@ impl Command for EditWhole {
             let roto = is_roto_bezier(tx.stage(), path);
             let tangents = |b: BezierPath, on: bool| if on { roto_bezier(&b) } else { b };
             match p.edit {
-                WholeEdit::Closed { closed } => edit_all(tx, path, |b| {
-                    let mut b = b.clone();
-                    b.closed = closed;
-                    Ok(tangents(b, roto))
-                })?,
+                WholeEdit::Closed { closed } => {
+                    let mode = crate::spline::spline_mode(tx.stage(), path);
+                    if matches!(
+                        mode,
+                        crate::spline::SplineMode::BSpline | crate::spline::SplineMode::XSpline
+                    ) {
+                        crate::spline::set_path_closed(tx, path, mode, closed)?;
+                    } else {
+                        edit_all(tx, path, |b| {
+                            let mut b = b.clone();
+                            b.closed = closed;
+                            Ok(tangents(b, roto))
+                        })?;
+                    }
+                }
                 WholeEdit::RotoBezier { on } => {
+                    if on
+                        && crate::spline::spline_mode(tx.stage(), path)
+                            != crate::spline::SplineMode::Bezier
+                    {
+                        crate::spline::clear_to_bezier(tx, path)?;
+                    }
                     edit_all(tx, path, |b| Ok(tangents(b.clone(), on)))?;
                     crate::util::set(tx, path, ROTO_BEZIER_ATTR, Value::Bool(on))?;
                 }
                 WholeEdit::FirstVertex { index } => {
-                    edit_all(tx, path, |b| with_first_vertex(b, index))?
+                    let mode = crate::spline::spline_mode(tx.stage(), path);
+                    if matches!(
+                        mode,
+                        crate::spline::SplineMode::BSpline | crate::spline::SplineMode::XSpline
+                    ) {
+                        crate::spline::set_first_vertex(tx, path, mode, index)?;
+                    } else {
+                        edit_all(tx, path, |b| with_first_vertex(b, index))?;
+                    }
+                }
+                WholeEdit::SplineMode { mode } => {
+                    crate::spline::convert_path_mode(tx, path, mode)?;
                 }
             }
         }

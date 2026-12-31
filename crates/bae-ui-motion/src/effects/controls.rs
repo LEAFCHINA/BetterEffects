@@ -1490,7 +1490,9 @@ fn param_row(
         }
         // A name without a stopwatch starts where the stopwatch would be.
         goto(ui, x + if animatable { NAME_X } else { 27.0 });
-        if box_text != Some(BoxText::Beside) {
+        if box_text != Some(BoxText::Beside)
+            && !(matches!(param.kind, ParamKind::Button) && param.flags.nameless)
+        {
             let w = (left + value_x(ui) - 4.0 - ui.cursor().left()).max(0.0);
             let (r, name) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click());
             // AE: double-clicking a property name reveals it in the Timeline.
@@ -2277,7 +2279,7 @@ fn value_control(
             let lut = (def.match_name == "ADBE Lumetri")
                 .then(|| bae_effects::LumetriLut::from_menu(param.id))
                 .flatten();
-            let (mut raw, mut filename) = (popup_index(value), None);
+            let (mut raw, mut filename, mut embedded) = (popup_index(value), None, None);
             if let Some(slot) = lut
                 && let Some(prim) = cx.stage.prim(effect)
             {
@@ -2285,6 +2287,9 @@ fn value_control(
                 let asset = prim.value(&file);
                 raw = slot.choice(prim.value(&first), prim.value(&second), asset);
                 filename = bae_effects::LumetriLut::filename(asset).map(str::to_owned);
+                if filename.is_none() {
+                    embedded = slot.embedded_display_name(|id| prim.value(&param_attr(id)));
+                }
             }
             let ocio = super::ocio_menu(cx.stage, effect, def, param, raw);
             let current = match ocio {
@@ -2296,14 +2301,17 @@ fn value_control(
             let shown = shown.and_then(|i| options.get(i)).cloned();
             let shown = shown.unwrap_or_default();
             let text = if current == 2 {
-                filename.as_deref().unwrap_or(&shown)
+                filename
+                    .as_deref()
+                    .or(embedded.as_deref())
+                    .unwrap_or(&shown)
             } else {
                 &shown
             };
             let chosen = popup_field(ui, id, label, text, &options, current);
             if let Some(slot) = lut {
-                let needs_file = current > 4 && slot.missing_preset(current)
-                    || current == 2 && filename.is_none();
+                let needs_file = current > 4 && slot.missing_preset(current) && embedded.is_none()
+                    || current == 2 && filename.is_none() && embedded.is_none();
                 if needs_file {
                     ui.label(tr("Load your own LUT"));
                 }

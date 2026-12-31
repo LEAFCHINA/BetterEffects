@@ -541,13 +541,7 @@ fn check(
 ) -> Snapshot {
     let has_decoder = bae_media::component::installed();
     let assets = match &inputs.project {
-        Some(path) => match bae_render::AssetFiles::for_location(path, vec![]) {
-            Ok(assets) => assets,
-            Err(e) => {
-                tracing::warn!("footage status: {e}");
-                bae_render::AssetFiles::beside(path)
-            }
-        },
+        Some(path) => bae_render::AssetFiles::open(Some(path)),
         None => bae_render::AssetFiles::new(None),
     };
     let pending = Mutex::new(inputs.files.iter());

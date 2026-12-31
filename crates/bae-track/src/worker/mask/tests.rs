@@ -204,3 +204,151 @@ fn a_mask_outside_the_picture_is_not_seen() {
     assert_eq!(mask.follow(None).sure, 0.0);
     assert_eq!(mask.moved, DMat3::IDENTITY);
 }
+
+#[test]
+fn spline_mask_keys_emit_path_and_perspective_warped_spline_data() {
+    use bae_model::{AuthorId, CommandRegistry};
+    use bae_motion::spline::{self, SplineControl, SplineMode, SplinePoint};
+    use serde_json::json;
+
+    let mut reg = CommandRegistry::with_builtins();
+    bae_motion::register_commands(&mut reg);
+    let mut stage = Stage::new();
+    let author = AuthorId::new("user:test").unwrap();
+    let comp: PrimPath = reg
+        .execute(
+            &mut stage,
+            &author,
+            "comp.create",
+            json!({"width": 640, "height": 360, "fps": 30}),
+        )
+        .unwrap()
+        .output["path"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let layer: PrimPath = reg
+        .execute(
+            &mut stage,
+            &author,
+            "layer.create",
+            json!({"comp": comp, "kind": "solid"}),
+        )
+        .unwrap()
+        .output["path"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mask: PrimPath = reg
+        .execute(
+            &mut stage,
+            &author,
+            "mask.create",
+            json!({"layer": layer, "kind": "rect", "position": [200.0, 160.0], "size": [120.0, 80.0]}),
+        )
+        .unwrap()
+        .output["mask"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ctrl0 = SplineControl {
+        closed: true,
+        points: vec![
+            SplinePoint::new([140.0, 120.0], 0.9),
+            SplinePoint::new([260.0, 120.0], -0.4),
+            SplinePoint::new([260.0, 200.0], 0.9),
+            SplinePoint::new([140.0, 200.0], -0.4),
+        ],
+        snapshot: None,
+    };
+    reg.execute(
+        &mut stage,
+        &author,
+        "spline.set_points",
+        json!({"path": mask, "mode": "x_spline", "control": ctrl0}),
+    )
+    .unwrap();
+    let path0 = spline::bake_to_bezier(SplineMode::XSpline, &ctrl0);
+    let warp = DMat3::from_cols_array(&[1.04, 0.03, 4e-4, -0.05, 0.97, -3e-4, 18.0, -11.0, 1.0]);
+    let ctrl1 = spline::warp_control(&ctrl0, |p| point(&warp, DVec2::from(p)).to_array());
+    let path1 = spline::remap_feathers(
+        &moved(&path0, &warp),
+        &spline::bake_to_bezier(SplineMode::XSpline, &ctrl1),
+    );
+    let dt = Time::from_seconds(1.0 / 30.0);
+    let mut frames = Vec::new();
+    keep(
+        &mut frames,
+        Time::ZERO,
+        vec![TrackedMask {
+            mask: mask.clone(),
+            path: path0.clone(),
+            spline: Some(ctrl0.clone()),
+        }],
+    );
+    keep(
+        &mut frames,
+        dt,
+        vec![TrackedMask {
+            mask: mask.clone(),
+            path: path1.clone(),
+            spline: Some(ctrl1.clone()),
+        }],
+    );
+    // Replacing an existing frame keeps frame count stable.
+    keep(
+        &mut frames,
+        dt,
+        vec![TrackedMask {
+            mask: mask.clone(),
+            path: path1.clone(),
+            spline: Some(ctrl1.clone()),
+        }],
+    );
+    assert_eq!(frames.len(), 2);
+
+    let edits = keys(&stage, &frames);
+    assert_eq!(edits.len(), 4);
+    reg.execute(
+        &mut stage,
+        &author,
+        "attr.set_many",
+        json!({"auto_key": true, "edits": edits}),
+    )
+    .unwrap();
+
+    let got0 = spline::read_control(&stage, &mask, Some(Time::ZERO)).unwrap();
+    let got1 = spline::read_control(&stage, &mask, Some(dt)).unwrap();
+    assert_eq!(got0, ctrl0);
+    for (p, want) in got1.points.iter().zip(&ctrl1.points) {
+        assert!(DVec2::from(p.pos).distance(DVec2::from(want.pos)) < 1e-6);
+        assert!((p.weight - want.weight).abs() < 1e-9);
+    }
+    let path_keys = query::attr_spec(&stage, &mask, "path")
+        .unwrap()
+        .keyframes
+        .len();
+    let data_keys = query::attr_spec(&stage, &mask, spline::SPLINE_DATA_ATTR)
+        .unwrap()
+        .keyframes
+        .len();
+    assert_eq!(path_keys, 2);
+    assert_eq!(data_keys, 2);
+    // Plain Bezier tracked mask emits only `path` (no `bae:spline_data`).
+    let bezier_edits = keys(
+        &stage,
+        &[(
+            Time::ZERO,
+            vec![TrackedMask {
+                mask,
+                path: path0,
+                spline: None,
+            }],
+        )],
+    );
+    assert_eq!(bezier_edits.len(), 1);
+    assert_eq!(bezier_edits[0]["attr"], "path");
+}

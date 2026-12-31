@@ -542,6 +542,13 @@ unsafe extern "C" fn set_color(m: ae::AEGP_MaskRefH, color: *const ae::AEGP_Colo
     unsafe { change(m, &body) }
 }
 
+/// ExtendScript `addProperty('ADBE Mask Atom')` creates a layer-sized rectangle (matching AE's
+/// scripting API), whereas C SDK `AEGP_CreateNewMask` creates an empty 0-vertex closed mask.
+const NEW_MASK_SCRIPT: &str = "var m = l.property('ADBE Mask Parade').addProperty('ADBE Mask Atom'); \
+     var s = new Shape(); s.vertices = []; s.inTangents = []; s.outTangents = []; s.closed = true; \
+     m.property('ADBE Mask Shape').setValue(s); \
+     return String(m.propertyIndex - 1);";
+
 /// AEGP_CreateNewMask: the last one of the layer.
 unsafe extern "C" fn new_mask(
     layer: ae::AEGP_LayerH,
@@ -550,9 +557,7 @@ unsafe extern "C" fn new_mask(
 ) -> ae::A_Err {
     // SAFETY: the plug-in's out values; layer handles are `When`s first.
     let (when, mask, index) = unsafe { (layer.cast::<When>().as_ref(), fresh(mask), fresh(index)) };
-    let body = "var m = l.property('ADBE Mask Parade').addProperty('ADBE Mask Atom'); \
-                return String(m.propertyIndex - 1);";
-    let made = idle::change_layer(layer, body);
+    let made = idle::change_layer(layer, NEW_MASK_SCRIPT);
     let made = made.and_then(|n| n.trim().parse::<usize>().map_err(|_| bad()));
     let place = match made {
         Ok(place) => place,
@@ -1209,6 +1214,104 @@ mod tests {
                 assert_eq!(frame.layers_wanted.take(), wanted);
                 assert_eq!(frame.masks[0].vertices[0][0], 100.0);
             });
+        }
+    }
+
+    #[test]
+    fn empty_closed_outline_accepts_created_vertices_without_leftover_corners() {
+        let empty = MaskPath {
+            id: 1,
+            name: "Mask 1".into(),
+            closed: true,
+            inverted: false,
+            mode: 1,
+            vertices: Vec::new(),
+            opacity: 100.0,
+            feather: [0.0, 0.0],
+            expansion: 0.0,
+            linear_falloff: false,
+            feathers: Vec::new(),
+        };
+        let handle = new_outline(&empty);
+        let expected = [
+            ae::AEGP_MaskVertex {
+                x: 100.0,
+                y: 200.0,
+                tan_in_x: -5.0,
+                tan_in_y: 0.0,
+                tan_out_x: 5.0,
+                tan_out_y: 0.0,
+            },
+            ae::AEGP_MaskVertex {
+                x: 150.0,
+                y: 250.0,
+                tan_in_x: 0.0,
+                tan_in_y: -4.0,
+                tan_out_x: 0.0,
+                tan_out_y: 4.0,
+            },
+            ae::AEGP_MaskVertex {
+                x: 80.0,
+                y: 260.0,
+                tan_in_x: 3.0,
+                tan_in_y: 1.0,
+                tan_out_x: -3.0,
+                tan_out_y: -1.0,
+            },
+        ];
+        // SAFETY: `handle` comes from `new_outline` and is freed exactly once at the end.
+        unsafe {
+            let mut open: ae::A_Boolean = 1;
+            assert_eq!(is_open(handle, &mut open), ok());
+            assert_eq!(open, 0);
+
+            let mut segs: ae::A_long = -1;
+            assert_eq!(num_segments(handle, &mut segs), ok());
+            assert_eq!(segs, 0);
+
+            for (i, v) in expected.iter().enumerate() {
+                assert_eq!(create_vertex(handle, i as ae::AEGP_VertexIndex), ok());
+                assert_eq!(set_vertex_info(handle, i as ae::AEGP_VertexIndex, v), ok());
+            }
+
+            assert_eq!(num_segments(handle, &mut segs), ok());
+            assert_eq!(segs, expected.len() as ae::A_long);
+            let outline = outline(handle).unwrap();
+            assert_eq!(outline.vertices.len(), expected.len());
+            for i in 0..=expected.len() {
+                let mut got = ae::AEGP_MaskVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    tan_in_x: 0.0,
+                    tan_in_y: 0.0,
+                    tan_out_x: 0.0,
+                    tan_out_y: 0.0,
+                };
+                assert_eq!(
+                    vertex_info(handle, i as ae::AEGP_VertexIndex, &mut got),
+                    ok()
+                );
+                let want = &expected[i % expected.len()];
+                assert_eq!(
+                    [
+                        got.x,
+                        got.y,
+                        got.tan_in_x,
+                        got.tan_in_y,
+                        got.tan_out_x,
+                        got.tan_out_y
+                    ],
+                    [
+                        want.x,
+                        want.y,
+                        want.tan_in_x,
+                        want.tan_in_y,
+                        want.tan_out_x,
+                        want.tan_out_y
+                    ]
+                );
+            }
+            free_outline(handle);
         }
     }
 }

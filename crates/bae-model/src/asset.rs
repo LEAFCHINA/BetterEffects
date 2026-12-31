@@ -24,8 +24,10 @@ use crate::path::PrimPath;
 use crate::time::{FrameRate, Time};
 use crate::value::Value;
 
+mod local_paths;
 mod look;
 mod places;
+pub use local_paths::{LOCAL_PATHS_ENV, LocalPathConfig, use_local_paths};
 pub use look::FolderLook;
 pub use places::{Place, keep_in, known, named, project_is_at, shown};
 
@@ -562,7 +564,8 @@ impl AssetResolver {
         .map_or(Resolution::Missing, Resolution::Searched)
     }
 
-    /// Check the recorded reference and team mappings without walking a directory.
+    /// Check the recorded reference, machine-local mappings, and team mappings
+    /// without walking a directory.
     pub fn resolve_recorded(&self, file: &AssetFile) -> Resolution {
         if let (Some(base), Some(rel)) = (&self.base_dir, &file.relative) {
             let p = join_relative(base, rel);
@@ -576,10 +579,10 @@ impl AssetResolver {
         if file.trim_start.is_none() && is_absolute(&file.original) && original.is_file() {
             return Resolution::Original(original);
         }
-        for m in self.mappings.iter().filter(|_| file.trim_start.is_none()) {
-            if let Some(mapped) = m.apply(&file.original) {
-                let p = PathBuf::from(from_slash(&mapped));
-                if p.is_file() {
+        if file.trim_start.is_none() {
+            let local = local_paths::snapshot();
+            for m in local.mappings.iter().chain(&self.mappings) {
+                if let Some(p) = apply_mapping(self.base_dir.as_deref(), file, m) {
                     return Resolution::Mapped(p);
                 }
             }
@@ -656,17 +659,138 @@ impl AssetResolver {
         found
     }
 
+    pub(super) fn effective_search_roots(&self) -> Vec<PathBuf> {
+        let local = local_paths::snapshot();
+        let mut roots = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+        if let Some(base) = &self.base_dir {
+            // Single-file `.bae` projects use the file itself as `base_dir`,
+            // so `read_dir` needs the containing folder instead.
+            let dir = if base.is_file() {
+                crate::project::folder_of(base)
+            } else {
+                base.as_path()
+            };
+            push_unique(dir.to_owned());
+        }
+        for dir in self.search_dirs.iter().chain(&local.search_dirs) {
+            push_unique(dir.clone());
+        }
+        roots
+    }
+
+    pub(super) fn effective_search_depth(&self) -> usize {
+        local_paths::snapshot()
+            .search_depth
+            .unwrap_or(self.search_depth)
+    }
+
     fn search(
         &self,
         cancelled: &impl Fn() -> bool,
         mut visit: impl FnMut(&fs::DirEntry) -> bool,
     ) -> Option<PathBuf> {
         let mut budget = SEARCHED;
-        self.base_dir
-            .iter()
-            .chain(&self.search_dirs)
-            .find_map(|dir| search(dir, self.search_depth, &mut budget, cancelled, &mut visit))
+        let depth = self.effective_search_depth();
+        self.effective_search_roots()
+            .into_iter()
+            .find_map(|dir| search(&dir, depth, &mut budget, cancelled, &mut visit))
     }
+}
+
+fn split_leading_relative(rel: &str) -> (&str, &str) {
+    let mut idx = 0;
+    let mut s = rel;
+    loop {
+        if let Some(rest) = s.strip_prefix("../") {
+            idx += 3;
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            idx += 2;
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    (&rel[..idx], s)
+}
+
+fn apply_mapping(
+    base_dir: Option<&Path>,
+    file: &AssetFile,
+    mapping: &PathMapping,
+) -> Option<PathBuf> {
+    if file.trim_start.is_some() {
+        return None;
+    }
+    let check_abs = |candidate: &str| {
+        if is_absolute(candidate) {
+            let p = PathBuf::from(from_slash(candidate));
+            p.is_file().then_some(p)
+        } else {
+            None
+        }
+    };
+    if let Some(mapped) = mapping.apply(&file.original)
+        && let Some(p) = check_abs(&mapped)
+    {
+        return Some(p);
+    }
+    let local_orig = places::known(&file.original);
+    if local_orig != file.original
+        && let Some(mapped) = mapping.apply(&local_orig)
+        && let Some(p) = check_abs(&mapped)
+    {
+        return Some(p);
+    }
+    if let Some(rel) = &file.relative {
+        // (a) Direct match on the stored relative path.
+        if let Some(mapped) = mapping.apply(rel) {
+            let p = if is_absolute(&mapped) {
+                PathBuf::from(from_slash(&mapped))
+            } else if let Some(base) = base_dir {
+                join_relative(base, &mapped)
+            } else {
+                PathBuf::new()
+            };
+            if !p.as_os_str().is_empty() && p.is_file() {
+                return Some(p);
+            }
+        }
+        // (b) Strip leading `../` / `./` so rules like `"02" -> "SC"` match
+        //     privacy-masked `local:<key>` entries stored as `../../../02/...`.
+        let (leading, tail) = split_leading_relative(rel);
+        if !leading.is_empty()
+            && !is_absolute(&mapping.from)
+            && !mapping.from.starts_with("..")
+            && let Some(mapped) = mapping.apply(tail)
+        {
+            let p = if is_absolute(&mapped) {
+                PathBuf::from(from_slash(&mapped))
+            } else if let Some(base) = base_dir {
+                join_relative(base, &format!("{leading}{mapped}"))
+            } else {
+                PathBuf::new()
+            };
+            if !p.as_os_str().is_empty() && p.is_file() {
+                return Some(p);
+            }
+        }
+        // (c) Match against the absolute path obtained by joining `rel` to `base_dir`.
+        if let Some(base) = base_dir {
+            let joined = to_slash(&join_relative(base, rel));
+            if let Some(mapped) = mapping.apply(&joined)
+                && let Some(p) = check_abs(&mapped)
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// The mapping implied by relinking `original` (as stored) to `found`: the longest
@@ -1139,6 +1263,175 @@ mod tests {
         assert_eq!(
             relative_path(Path::new("/p"), Path::new("/p/a.mov")).unwrap(),
             "a.mov"
+        );
+    }
+
+    #[test]
+    fn mapping_handles_relative_local_masked_and_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("Project/EP18/film.bae");
+        let sc_clip = dir.path().join("SC/EP18/clip.mov");
+        let sz_clip = dir.path().join("02/EP18/new.mov");
+        let other_clip = dir.path().join("020/EP18/clip.mov");
+        fs::create_dir_all(proj.parent().unwrap()).unwrap();
+        fs::create_dir_all(sc_clip.parent().unwrap()).unwrap();
+        fs::create_dir_all(sz_clip.parent().unwrap()).unwrap();
+        fs::create_dir_all(other_clip.parent().unwrap()).unwrap();
+        fs::write(&proj, b"bae").unwrap();
+        fs::write(&sc_clip, b"abcd").unwrap();
+        fs::write(&sz_clip, b"efgh").unwrap();
+        fs::write(&other_clip, b"ijkl").unwrap();
+
+        let masked = AssetFile {
+            relative: Some("../../../02/EP18/clip.mov".into()),
+            original: "local:0123456789abcdef/clip.mov".into(),
+            size: 4,
+            mtime_ms: None,
+            hash: None,
+            trim_start: None,
+        };
+
+        // Relative-to-relative swap (`02` -> `SC`) through `../../../`.
+        let resolver = AssetResolver::new(
+            Some(proj.clone()),
+            vec![PathMapping {
+                from: "02".into(),
+                to: "SC".into(),
+            }],
+        );
+        assert_eq!(
+            resolver.resolve_recorded(&masked),
+            Resolution::Mapped(sc_clip.clone())
+        );
+
+        // Relative-to-absolute swap (`02/EP18` -> `<dir>/SC/EP18`).
+        let resolver = AssetResolver::new(
+            Some(proj.clone()),
+            vec![PathMapping {
+                from: "02/EP18".into(),
+                to: to_slash(&dir.path().join("SC/EP18")),
+            }],
+        );
+        assert_eq!(
+            resolver.resolve_recorded(&masked),
+            Resolution::Mapped(sc_clip.clone())
+        );
+
+        // Joined-base absolute mapping (`<dir>/02` -> `<dir>/SC`).
+        let resolver = AssetResolver::new(
+            Some(proj.clone()),
+            vec![PathMapping {
+                from: to_slash(&dir.path().join("02")),
+                to: to_slash(&dir.path().join("SC")),
+            }],
+        );
+        assert_eq!(
+            resolver.resolve_recorded(&masked),
+            Resolution::Mapped(sc_clip.clone())
+        );
+
+        // Reverse direction (`SC` -> `02`).
+        let reverse = AssetFile {
+            relative: Some("../../../SC/EP18/new.mov".into()),
+            original: "local:fedcba9876543210/new.mov".into(),
+            size: 4,
+            mtime_ms: None,
+            hash: None,
+            trim_start: None,
+        };
+        let resolver = AssetResolver::new(
+            Some(proj.clone()),
+            vec![PathMapping {
+                from: "SC".into(),
+                to: "02".into(),
+            }],
+        );
+        assert_eq!(
+            resolver.resolve_recorded(&reverse),
+            Resolution::Mapped(sz_clip)
+        );
+
+        // Segment boundary: `02` must not match `020/EP18/clip.mov`.
+        let near_miss = AssetFile {
+            relative: Some("../../../020/EP18/clip.mov".into()),
+            original: "C:/missing/020/EP18/clip.mov".into(),
+            size: 4,
+            mtime_ms: None,
+            hash: None,
+            trim_start: None,
+        };
+        assert_eq!(
+            apply_mapping(
+                Some(&proj),
+                &near_miss,
+                &PathMapping {
+                    from: "02".into(),
+                    to: "SC".into(),
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            apply_mapping(
+                Some(&proj),
+                &near_miss,
+                &PathMapping {
+                    from: "C:/missing/02".into(),
+                    to: to_slash(&dir.path().join("SC")),
+                }
+            ),
+            None
+        );
+
+        // Trimmed copies never use path mappings.
+        let trimmed = AssetFile {
+            trim_start: Some(Time::from_seconds(1.0)),
+            ..masked.clone()
+        };
+        let resolver = AssetResolver::new(
+            Some(proj),
+            vec![PathMapping {
+                from: "02".into(),
+                to: "SC".into(),
+            }],
+        );
+        assert_eq!(resolver.resolve_recorded(&trimmed), Resolution::Missing);
+    }
+
+    #[test]
+    fn single_file_bae_searches_parent_and_search_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("film.bae");
+        let beside = dir.path().join("footage/clip.mov");
+        fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        fs::write(&proj, b"bae").unwrap();
+        fs::write(&beside, b"12345").unwrap();
+
+        let missing_ref = AssetFile {
+            relative: Some("../../../gone/clip.mov".into()),
+            original: "local:aaaa1111bbbb2222/clip.mov".into(),
+            size: 5,
+            mtime_ms: None,
+            hash: None,
+            trim_start: None,
+        };
+        let resolver = AssetResolver::new(Some(proj.clone()), Vec::new());
+        assert_eq!(resolver.resolve(&missing_ref), Resolution::Searched(beside));
+
+        // Mismatched layout under `search_dirs`.
+        let extra = tempfile::tempdir().unwrap();
+        let elsewhere = extra.path().join("deep/sub/clip.mov");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, b"123456").unwrap();
+        let mut resolver = AssetResolver::new(Some(proj), Vec::new());
+        resolver.search_dirs.push(extra.path().to_owned());
+        let other_size = AssetFile {
+            size: 6,
+            ..missing_ref
+        };
+        assert_eq!(
+            resolver.resolve(&other_size),
+            Resolution::Searched(elsewhere)
         );
     }
 }

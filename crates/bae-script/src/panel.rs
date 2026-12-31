@@ -80,7 +80,8 @@ pub fn classify(id: &str) -> Option<Result<(), &'static str>> {
         | "shape.remove_dash"
         | "shape.set_paint"
         | "shape.ungroup"
-        | "solid.set_settings" => Ok(()),
+        | "solid.set_settings"
+        | "spline.set_points" => Ok(()),
         "attr.bake_expression" | "attr.set_expression" | "attr.set_expressions" | "script.run" => {
             Err("Scripts can request resources outside panel permissions")
         }

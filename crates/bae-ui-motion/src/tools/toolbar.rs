@@ -448,7 +448,19 @@ impl AeToolbar {
                 });
                 add_menu(ui, cx, &o, !paint.is_empty());
                 if tool.is_pen() {
-                    widgets::checkbox(ui, &mut o.roto_bezier, tr("RotoBezier"));
+                    use bae_motion::spline::SplineMode;
+                    const MODES: [SplineMode; 3] =
+                        [SplineMode::Bezier, SplineMode::BSpline, SplineMode::XSpline];
+                    let items = [tr("Bezier"), tr("Nuke B-Spline"), tr("Mocha X-Spline")];
+                    let mut i = MODES.iter().position(|m| *m == o.spline_mode).unwrap_or(0);
+                    ui.label(small(tr("Spline:")));
+                    let width = widgets::dropdown_fit_width(ui, &items);
+                    if widgets::dropdown(ui, "spline_mode", &mut i, &items, width).changed() {
+                        o.spline_mode = MODES[i];
+                    }
+                    if o.spline_mode == SplineMode::Bezier {
+                        widgets::checkbox(ui, &mut o.roto_bezier, tr("RotoBezier"));
+                    }
                 } else {
                     widgets::checkbox(ui, &mut o.bezier_path, tr("Bezier Path"))
                         .on_hover_text(tr("Create new shape as a Bezier path"));

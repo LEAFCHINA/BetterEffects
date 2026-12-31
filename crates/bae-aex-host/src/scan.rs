@@ -296,15 +296,69 @@ pub fn camera_lut_folders(added: Vec<PathBuf>) -> impl Iterator<Item = PathBuf> 
         .filter_map(camera_folder)
 }
 
-fn camera_folder(ae: AfterEffects) -> Option<PathBuf> {
-    let inside = if cfg!(windows) {
-        ae.program()
+/// All Lumetri LUT search folders (Technical, Creative, Legacy across installed/added AE versions
+/// honoring the preferred AE release, plus Adobe Common LUT folders) that currently exist on disk.
+pub fn lut_folders(added: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if dir.is_dir() && !dirs.iter().any(|existing| same(existing, &dir)) {
+            dirs.push(dir);
+        }
+    };
+    let mut apps = installed_ae();
+    let version = PREFERRED.lock().unwrap().clone();
+    preferred_first(&mut apps, &version);
+    for ae in apps
+        .into_iter()
+        .chain(added.into_iter().map(AfterEffects::at))
+    {
+        if let Some(inside) = ae_contents(ae) {
+            for sub in ["Technical", "Creative", "Legacy"] {
+                push(inside.join("Lumetri/LUTs").join(sub));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        push(program_files().join(r"Adobe\Common\LUTs\Technical"));
+        push(program_files().join(r"Adobe\Common\LUTs\Creative"));
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            for sub in ["Technical", "Creative", "Input", "Output"] {
+                push(appdata.join(r"Adobe\Common\LUTs").join(sub));
+            }
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData").map(PathBuf::from) {
+            push(program_data.join(r"Adobe\Common\LUTs\Technical"));
+            push(program_data.join(r"Adobe\Common\LUTs\Creative"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let system = Path::new("/Library/Application Support/Adobe/Common/LUTs");
+        push(system.join("Technical"));
+        push(system.join("Creative"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let user = home.join("Library/Application Support/Adobe/Common/LUTs");
+            for sub in ["Technical", "Creative", "Input", "Output"] {
+                push(user.join(sub));
+            }
+        }
+    }
+    dirs
+}
+
+fn ae_contents(ae: AfterEffects) -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(ae.program())
     } else {
         let mut name = ae.app.file_name()?.to_owned();
         name.push(".app");
-        ae.app.join(name).join("Contents")
-    };
-    Some(inside.join("Lumetri/LUTs/Technical"))
+        Some(ae.app.join(name).join("Contents"))
+    }
+}
+
+fn camera_folder(ae: AfterEffects) -> Option<PathBuf> {
+    Some(ae_contents(ae)?.join("Lumetri/LUTs/Technical"))
 }
 
 /// The newest After Effects' application folder.

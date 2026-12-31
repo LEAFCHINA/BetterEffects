@@ -261,11 +261,17 @@ pub fn param_def(p: &ParamDescriptor) -> ModelParam {
         }
     };
 
-    // A checkbox can have its text beside the box alone: AE calls it that then.
+    // A checkbox or button can carry its caption without a row name: AE stores it in `pdnm`.
     let beside = match &p.kind {
-        ParamKind::Checkbox { label, .. } if p.name.as_str().trim().is_empty() => {
+        ParamKind::Checkbox { label, .. } | ParamKind::Button { label }
+            if p.name.as_str().trim().is_empty() =>
+        {
             Some(label).filter(|l| !l.is_empty())
         }
+        _ => None,
+    };
+    let arb_type = match &p.kind {
+        ParamKind::ArbitraryData { arb_type, .. } => Some(*arb_type),
         _ => None,
     };
     let f = &p.flags;
@@ -290,6 +296,11 @@ pub fn param_def(p: &ParamDescriptor) -> ModelParam {
         ae_type: Some(pf_param_type(&p.kind)),
         former_id: p.former_id.map(|id| id.0),
         nameless: beside.is_some(),
+        no_ecw_ui: ui.no_ecw_ui,
+        std_control_only: ui.std_control_only,
+        cannot_interp: f.cannot_interp,
+        arb_type,
+        custom_ui_size: p.custom_ui_size.map(|(w, h)| [w, h]),
     };
     // Checkboxes, popups and references hold in BAE anyway; only numeric
     // params lose the hold-only behaviour.

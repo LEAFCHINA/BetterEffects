@@ -267,6 +267,21 @@ pub struct ParamFlags {
     /// its box, and the name column is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nameless: bool,
+    /// Parameter has no UI in Effect Controls (AE `PF_PUI_NO_ECW_UI`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_ecw_ui: bool,
+    /// Parameter shows a standard control without a data stream (AE `PF_PUI_STD_CONTROL_ONLY`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub std_control_only: bool,
+    /// Parameter uses hold interpolation only (AE `PF_ParamFlag_CANNOT_INTERP`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_interp: bool,
+    /// Plug-in arbitrary data type id (`PF_ArbitraryDef.id`, stored LE at `pard[56..58]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arb_type: Option<u16>,
+    /// Custom UI control size `(width, height)` stored BE at `pard[8..12]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_ui_size: Option<[u16; 2]>,
 }
 
 /// [`ParamFlags::default_ref`] of a layer parameter that starts on the

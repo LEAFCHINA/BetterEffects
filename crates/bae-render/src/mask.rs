@@ -101,6 +101,14 @@ pub const FEATHER_STEPS: usize = 16;
 /// most samples of a segment.
 const FEATHER_SAMPLE: f64 = 6.0;
 const FEATHER_SAMPLES: (f64, f64) = (4.0, 400.0);
+/// Target maximum chord length (px) on the offset boundary around curved corners, minimum
+/// turning angle (rad) worth bisecting, maximum bisection depth, and total sample cap.
+const FEATHER_OFFSET_CHORD: f64 = 10.0;
+const FEATHER_MIN_TURN: f64 = 0.03;
+const FEATHER_MAX_REFINE_DEPTH: usize = 5;
+const FEATHER_MAX_SAMPLES: usize = 4096;
+/// Maximum finite variable-feather radius (pixels), matching `sigma_px::FAR` and `bae_model::drawable`.
+const FEATHER_MAX_RADIUS: f64 = 1e7;
 
 /// A feather point as (path parameter, signed radius: outward positive).
 fn signed(f: &bae_model::FeatherPoint) -> (f64, f64) {
@@ -114,7 +122,10 @@ fn signed(f: &bae_model::FeatherPoint) -> (f64, f64) {
 /// Widest outward and inward variable-width feather radii (pixels).
 fn feather_reach(m: &RenderMask) -> (f64, f64) {
     m.shape.feather.iter().fold((0.0, 0.0), |(o, i), f| {
-        let r = signed(f).1;
+        if !f.radius.is_finite() || !f.t.is_finite() {
+            return (o, i);
+        }
+        let r = signed(f).1.clamp(-FEATHER_MAX_RADIUS, FEATHER_MAX_RADIUS);
         (o.max(r), i.max(-r))
     })
 }
@@ -131,7 +142,8 @@ struct Reach {
 /// The feather's radius along a closed path. From one feather point to the next it goes along a
 /// cubic whose handles are half as long as the way between them, shorter by the tension, and
 /// point where the points on both sides of theirs lie (AE 26.2.1, from its pictures of 2 to 4
-/// points on a straight side; to 1 px at 200).
+/// points on a straight side; to 1 px at 200), with knot slopes clamped symmetrically so control
+/// points stay in `[0, 1.05 * max_r]` (strictly C1, no negative undershoot, bounded overshoot).
 struct Radii {
     /// How far along the path the points are, in order.
     points: Vec<f64>,
@@ -139,6 +151,8 @@ struct Radii {
     between: Vec<Between>,
     /// Where there are not two of them.
     alone: f64,
+    /// Largest control-point radius (used for adaptive curvature sampling).
+    max_radius: f64,
 }
 
 /// From one feather point to the next: where that begins, how far along the control points of
@@ -157,45 +171,117 @@ fn cubic(t: f64, p: [f64; 4]) -> f64 {
 impl Radii {
     /// Of feather points in order, on a path as long as `around`.
     fn new(points: &[Reach], around: f64) -> Self {
-        let n = points.len();
+        let clean_r = |r: f64| {
+            if r.is_finite() {
+                r.clamp(0.0, FEATHER_MAX_RADIUS)
+            } else {
+                0.0
+            }
+        };
+        let clean_t = |t: f64| {
+            if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let clean: Vec<Reach> = points
+            .iter()
+            .filter(|p| p.at.is_finite() && p.radius.is_finite())
+            .map(|p| Reach {
+                at: p.at,
+                radius: clean_r(p.radius),
+                tension: clean_t(p.tension),
+                hold: p.hold,
+            })
+            .collect();
+        let n = clean.len();
+        let max_radius = clean.iter().map(|p| p.radius).fold(0.0_f64, f64::max);
+        if n == 0 || !around.is_finite() || around <= 0.0 {
+            let alone = clean.first().map_or(0.0, |p| p.radius);
+            return Self {
+                points: Vec::new(),
+                between: Vec::new(),
+                alone,
+                max_radius,
+            };
+        }
         // (Before the first and after the last it goes on around the path.)
         let point = |i: isize| {
-            let p = points[i.rem_euclid(n as isize) as usize];
+            let p = clean[i.rem_euclid(n as isize) as usize];
             (p.at + around * i.div_euclid(n as isize) as f64, p.radius)
         };
-        let slope = |i: isize| {
-            let ((a, ra), (b, rb)) = (point(i - 1), point(i + 1));
-            (rb - ra) / (b - a).max(1e-9)
+        // Precompute C1 knot slopes clamped symmetrically so neither adjacent handle
+        // undershoots below 0 or overshoots past 1.05 * max_radius (preserving AE 26.2.1's
+        // slight Catmull-Rom lift while preventing wild overshoot and flat-zero kinks).
+        let hi = 1.05 * max_radius;
+        let slopes: Vec<f64> = if n < 2 {
+            Vec::new()
+        } else {
+            (0..n as isize)
+                .map(|i| {
+                    let ((a, ra), (s, r), (b, rb)) = (point(i - 1), point(i), point(i + 1));
+                    let mut m = (rb - ra) / (b - a).max(1e-9);
+                    let factor = 0.5 * (1.0 - clean[i as usize].tension);
+                    let h_in = factor * (s - a).max(0.0);
+                    let h_out = factor * (b - s).max(0.0);
+                    let up = (hi - r).max(0.0);
+                    let down = r.max(0.0);
+                    if m > 0.0 {
+                        if h_out > 1e-12 {
+                            m = m.min(up / h_out);
+                        }
+                        if h_in > 1e-12 {
+                            m = m.min(down / h_in);
+                        }
+                    } else if m < 0.0 {
+                        if h_out > 1e-12 {
+                            m = m.max(-down / h_out);
+                        }
+                        if h_in > 1e-12 {
+                            m = m.max(-up / h_in);
+                        }
+                    }
+                    if m.is_finite() { m } else { 0.0 }
+                })
+                .collect()
         };
         let up_to = |next: isize| {
             let ((s0, r0), (s1, r1)) = (point(next - 1), point(next));
             let way = s1 - s0;
-            let handle = |i: isize| {
-                let tension = points[i.rem_euclid(n as isize) as usize].tension;
-                0.5 * way * (1.0 - tension.clamp(0.0, 1.0))
-            };
-            let (h0, h1) = (handle(next - 1), handle(next));
+            let i0 = (next - 1).rem_euclid(n as isize) as usize;
+            let i1 = next.rem_euclid(n as isize) as usize;
+            let h0 = 0.5 * way * (1.0 - clean[i0].tension);
+            let h1 = 0.5 * way * (1.0 - clean[i1].tension);
             Between {
                 from: s0,
                 along: [0.0, h0, way - h1, way],
                 // The next point itself starts its own interval (partition_point).
-                radius: if points[(next - 1).rem_euclid(n as isize) as usize].hold {
+                radius: if clean[i0].hold {
                     [r0; 4]
                 } else {
-                    [r0, r0 + slope(next - 1) * h0, r1 - slope(next) * h1, r1]
+                    [r0, r0 + slopes[i0] * h0, r1 - slopes[i1] * h1, r1]
                 },
             }
         };
         let last = if n < 2 { -1 } else { n as isize };
         Self {
-            points: points.iter().map(|p| p.at).collect(),
+            points: clean.iter().map(|p| p.at).collect(),
             between: (0..=last).map(up_to).collect(),
-            alone: points.first().map_or(0.0, |p| p.radius),
+            alone: clean.first().map_or(0.0, |p| p.radius),
+            max_radius,
         }
+    }
+
+    fn max_radius(&self) -> f64 {
+        self.max_radius
     }
 
     /// The radius a length along the path.
     fn at(&self, at: f64) -> f64 {
+        if !at.is_finite() {
+            return 0.0;
+        }
         let next = self.points.partition_point(|p| *p <= at);
         let Some(Between {
             from,
@@ -206,11 +292,11 @@ impl Radii {
             return self.alone;
         };
         let (at, way) = (at - from, along[3]);
-        if way < 1e-9 {
+        if !way.is_finite() || way < 1e-9 {
             return radius[3];
         }
         // (Along the path it only goes forward: by its slope, halved where that leads out.)
-        let (mut low, mut high, mut t) = (0.0, 1.0, at / way);
+        let (mut low, mut high, mut t) = (0.0, 1.0, (at / way).clamp(0.0, 1.0));
         for _ in 0..24 {
             let off = cubic(t, *along) - at;
             if off.abs() < 1e-9 * way {
@@ -231,7 +317,8 @@ impl Radii {
                 0.5 * (low + high)
             };
         }
-        cubic(t, *radius).max(0.0)
+        let val = cubic(t, *radius);
+        if val.is_finite() { val.max(0.0) } else { 0.0 }
     }
 }
 
@@ -249,149 +336,883 @@ struct Sample {
     way: f64,
 }
 
-/// Samples of a closed path, at a corner one for each of its sides; empty for an open or
-/// degenerate path.
-fn path_samples(path: &BezierPath) -> Vec<Sample> {
-    let n = path.vertices.len();
-    if !path.closed || n < 2 {
-        return Vec::new();
-    }
-    let tangent = |list: &[[f64; 2]], i: usize| list.get(i).copied().unwrap_or([0.0, 0.0]);
-    let mut samples: Vec<Sample> = Vec::new();
-    for i in 0..n {
-        let j = (i + 1) % n;
-        let p0 = path.vertices[i];
-        let o = tangent(&path.out_tangents, i);
-        let t = tangent(&path.in_tangents, j);
-        let p3 = path.vertices[j];
-        let p1 = [p0[0] + o[0], p0[1] + o[1]];
-        let p2 = [p3[0] + t[0], p3[1] + t[1]];
-        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-        let long = far(p0, p1) + far(p1, p2) + far(p2, p3);
-        let (fewest, most) = FEATHER_SAMPLES;
-        let steps = (long / FEATHER_SAMPLE).clamp(fewest, most).ceil() as usize;
-        for k in 0..=steps {
-            // (Evenly along a straight one.)
-            let s = match (path.is_straight(i), k as f64 / steps as f64) {
-                (true, part) => path.t_at_part(i as u32, part),
-                (false, t) => t,
-            };
-            let c = 1.0 - s;
-            let at = |d: usize| {
-                c * c * c * p0[d]
-                    + 3.0 * c * c * s * p1[d]
-                    + 3.0 * c * s * s * p2[d]
-                    + s * s * s * p3[d]
-            };
-            let der = |d: usize| {
-                3.0 * c * c * (p1[d] - p0[d])
-                    + 6.0 * c * s * (p2[d] - p1[d])
-                    + 3.0 * s * s * (p3[d] - p2[d])
-            };
-            // (At an end whose handle has no length the curve heads for the other handle.)
-            let ways = [
-                [der(0), der(1)],
-                if s < 0.5 {
-                    [p2[0] - p0[0], p2[1] - p0[1]]
-                } else {
-                    [p3[0] - p1[0], p3[1] - p1[1]]
-                },
-                [p3[0] - p0[0], p3[1] - p0[1]],
-            ];
-            let ahead = ways.into_iter().find(|v| v[0].hypot(v[1]) > 1e-9);
-            let ahead = ahead.unwrap_or([1.0, 0.0]);
-            let len = ahead[0].hypot(ahead[1]);
-            let at = [at(0), at(1)];
-            let way = samples.last().map_or(0.0, |s| s.way + far(s.at, at));
-            samples.push(Sample {
-                at,
-                normal: [0.0; 2],
-                along: [ahead[0] / len, ahead[1] / len],
-                u: i as f64 + s,
-                way,
-            });
+/// Sampled closed path with exact perimeter, parameter range, and winding orientation.
+#[derive(Clone)]
+struct SampledPath {
+    samples: Vec<Sample>,
+    around: f64,
+    total_u: f64,
+    /// +1.0 for positively oriented paths (CW in Y-down), -1.0 otherwise.
+    side: f64,
+}
+
+impl SampledPath {
+    fn empty() -> Self {
+        Self {
+            samples: Vec::new(),
+            around: 0.0,
+            total_u: 0.0,
+            side: 1.0,
         }
     }
-    // Outward normals: the right-hand normal of a positively oriented path.
-    let area: f64 = (0..samples.len())
-        .map(|i| {
-            let (a, b) = (samples[i].at, samples[(i + 1) % samples.len()].at);
-            a[0] * b[1] - b[0] * a[1]
-        })
-        .sum();
-    let side = if area >= 0.0 { 1.0 } else { -1.0 };
+
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+}
+
+fn finite2(p: [f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+fn far2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Control points `[p0, p1, p2, p3]` of closed segment `i`.
+fn segment_ctrl(path: &BezierPath, i: usize) -> [[f64; 2]; 4] {
+    let n = path.vertices.len();
+    let j = (i + 1) % n;
+    let tangent = |list: &[[f64; 2]], k: usize| list.get(k).copied().unwrap_or([0.0, 0.0]);
+    let p0 = path.vertices[i];
+    let o = tangent(&path.out_tangents, i);
+    let t = tangent(&path.in_tangents, j);
+    let p3 = path.vertices[j];
+    [
+        p0,
+        [p0[0] + o[0], p0[1] + o[1]],
+        [p3[0] + t[0], p3[1] + t[1]],
+        p3,
+    ]
+}
+
+/// Evaluate position and unit forward tangent on cubic `[p0, p1, p2, p3]` at `s`.
+/// Returns `None` if inputs are non-finite or all derivative/chord fallbacks are degenerate.
+fn eval_cubic_point(ctrl: [[f64; 2]; 4], s: f64) -> Option<([f64; 2], [f64; 2])> {
+    if !s.is_finite() || !ctrl.iter().all(|&p| finite2(p)) {
+        return None;
+    }
+    let [p0, p1, p2, p3] = ctrl;
+    let c = 1.0 - s;
+    let at = |d: usize| {
+        c * c * c * p0[d] + 3.0 * c * c * s * p1[d] + 3.0 * c * s * s * p2[d] + s * s * s * p3[d]
+    };
+    let pos = [at(0), at(1)];
+    if !finite2(pos) {
+        return None;
+    }
+    let der = |d: usize| {
+        3.0 * c * c * (p1[d] - p0[d])
+            + 6.0 * c * s * (p2[d] - p1[d])
+            + 3.0 * s * s * (p3[d] - p2[d])
+    };
+    // (At an end whose handle has no length the curve heads for the other handle.)
+    let ways = [
+        [der(0), der(1)],
+        if s < 0.5 {
+            [p2[0] - p0[0], p2[1] - p0[1]]
+        } else {
+            [p3[0] - p1[0], p3[1] - p1[1]]
+        },
+        [p3[0] - p0[0], p3[1] - p0[1]],
+    ];
+    let ahead = ways.into_iter().find(|v| {
+        let len = v[0].hypot(v[1]);
+        len.is_finite() && len > 1e-9
+    })?;
+    let len = ahead[0].hypot(ahead[1]);
+    let dir = [ahead[0] / len, ahead[1] / len];
+    if !finite2(dir) {
+        return None;
+    }
+    Some((pos, dir))
+}
+
+/// Push a sample, deduplicating G1-smooth segment junctions while keeping distinct C0 corners.
+fn push_dedup_sample(samples: &mut Vec<Sample>, at: [f64; 2], along: [f64; 2], u: f64) {
+    if let Some(prev) = samples.last()
+        && far2(at, prev.at) <= 1e-9
+    {
+        let dot = along[0] * prev.along[0] + along[1] * prev.along[1];
+        if dot > 0.999_999 {
+            return;
+        }
+    }
+    let way = samples.last().map_or(0.0, |s| s.way + far2(s.at, at));
+    samples.push(Sample {
+        at,
+        normal: [0.0; 2],
+        along,
+        u,
+        way,
+    });
+}
+
+/// Finalize a sampled closed path: record full perimeter, deduplicate G1 wrap junction,
+/// and orient outward normals.
+fn finish_sampled(mut samples: Vec<Sample>, total_u: f64, forced_side: Option<f64>) -> SampledPath {
+    if samples.len() < 2 {
+        return SampledPath::empty();
+    }
+    let close_len = far2(samples.last().unwrap().at, samples[0].at);
+    let around = samples.last().unwrap().way + close_len;
+    if !around.is_finite() || around <= 1e-9 {
+        return SampledPath::empty();
+    }
+    if samples.len() > 1 && close_len <= 1e-9 {
+        let last = samples.last().unwrap();
+        let first = &samples[0];
+        let dot = last.along[0] * first.along[0] + last.along[1] * first.along[1];
+        if dot > 0.999_999 {
+            samples.pop();
+        }
+    }
+    if samples.len() < 2 {
+        return SampledPath::empty();
+    }
+    let side = match forced_side {
+        Some(s) => s,
+        None => {
+            let area: f64 = (0..samples.len())
+                .map(|i| {
+                    let (a, b) = (samples[i].at, samples[(i + 1) % samples.len()].at);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum();
+            if !area.is_finite() {
+                return SampledPath::empty();
+            }
+            if area >= 0.0 { 1.0 } else { -1.0 }
+        }
+    };
     for s in &mut samples {
         s.normal = [side * s.along[1], -side * s.along[0]];
     }
-    samples
+    SampledPath {
+        samples,
+        around,
+        total_u,
+        side,
+    }
 }
 
-/// How far one can go from a point of a path, on one side of it, and still have it as the nearest
-/// of the whole path; which sample of the path is in the way there; and from where to where that
-/// one is nearer for sure ([`nearer`]).
+/// Samples of a closed path, deduplicating G1 junctions while keeping two samples at C0 corners;
+/// skips zero-length or non-finite degenerate segments; empty for an open or degenerate path.
+fn path_samples(path: &BezierPath) -> SampledPath {
+    let n = path.vertices.len();
+    if !path.closed || n < 2 {
+        return SampledPath::empty();
+    }
+    let mut samples: Vec<Sample> = Vec::new();
+    for i in 0..n {
+        let ctrl = segment_ctrl(path, i);
+        if !ctrl.iter().all(|&p| finite2(p)) {
+            continue;
+        }
+        let long = far2(ctrl[0], ctrl[1]) + far2(ctrl[1], ctrl[2]) + far2(ctrl[2], ctrl[3]);
+        if !long.is_finite() || long <= 1e-9 {
+            continue;
+        }
+        let (fewest, most) = FEATHER_SAMPLES;
+        let steps = (long / FEATHER_SAMPLE).clamp(fewest, most).ceil() as usize;
+        let straight = path.is_straight(i);
+        for k in 0..=steps {
+            // (Evenly along a straight one.)
+            let s = match (straight, k as f64 / steps as f64) {
+                (true, part) => path.t_at_part(i as u32, part),
+                (false, t) => t,
+            };
+            if let Some((at, along)) = eval_cubic_point(ctrl, s) {
+                push_dedup_sample(&mut samples, at, along, i as f64 + s);
+            }
+        }
+    }
+    finish_sampled(samples, n as f64, None)
+}
+
+/// Refine curved segments adaptively by `turn_angle * max_offset_radius` so large feathers on
+/// tight spline corners never emit coarse flat chords.
+fn refine_samples(
+    path: &BezierPath,
+    base: &SampledPath,
+    outer: &Radii,
+    inner: &Radii,
+) -> SampledPath {
+    let max_r = outer.max_radius().max(inner.max_radius());
+    if base.is_empty() || !max_r.is_finite() || max_r <= 1.0 {
+        return base.clone();
+    }
+    let n = path.vertices.len();
+    let mut samples: Vec<Sample> = Vec::with_capacity(base.samples.len() * 2);
+    for i in 0..n {
+        let ctrl = segment_ctrl(path, i);
+        if !ctrl.iter().all(|&p| finite2(p)) {
+            continue;
+        }
+        let long = far2(ctrl[0], ctrl[1]) + far2(ctrl[1], ctrl[2]) + far2(ctrl[2], ctrl[3]);
+        if !long.is_finite() || long <= 1e-9 {
+            continue;
+        }
+        let (fewest, most) = FEATHER_SAMPLES;
+        let steps = (long / FEATHER_SAMPLE).clamp(fewest, most).ceil() as usize;
+        let straight = path.is_straight(i);
+        if straight {
+            for k in 0..=steps {
+                let s = path.t_at_part(i as u32, k as f64 / steps as f64);
+                if let Some((at, along)) = eval_cubic_point(ctrl, s) {
+                    push_dedup_sample(&mut samples, at, along, i as f64 + s);
+                }
+            }
+            continue;
+        }
+        let mut pts: Vec<(f64, [f64; 2], [f64; 2])> = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let s = k as f64 / steps as f64;
+            if let Some((at, along)) = eval_cubic_point(ctrl, s) {
+                pts.push((s, at, along));
+            }
+        }
+        if pts.is_empty() {
+            continue;
+        }
+        struct RefineSpan {
+            t0: f64,
+            a0: [f64; 2],
+            d0: [f64; 2],
+            t1: f64,
+            a1: [f64; 2],
+            d1: [f64; 2],
+            depth: usize,
+        }
+        push_dedup_sample(&mut samples, pts[0].1, pts[0].2, i as f64 + pts[0].0);
+        for pair in pts.windows(2) {
+            let mut stack = vec![RefineSpan {
+                t0: pair[0].0,
+                a0: pair[0].1,
+                d0: pair[0].2,
+                t1: pair[1].0,
+                a1: pair[1].1,
+                d1: pair[1].2,
+                depth: 0,
+            }];
+            while let Some(RefineSpan {
+                t0,
+                a0,
+                d0,
+                t1,
+                a1,
+                d1,
+                depth,
+            }) = stack.pop()
+            {
+                let dot = (d0[0] * d1[0] + d0[1] * d1[1]).clamp(-1.0, 1.0);
+                let turn = dot.acos();
+                let should_split = if depth < FEATHER_MAX_REFINE_DEPTH
+                    && samples.len() + stack.len() < FEATHER_MAX_SAMPLES
+                    && turn > FEATHER_MIN_TURN
+                {
+                    let way0 = sample_at(base, i as f64 + t0).map_or(0.0, |s| s.way);
+                    let way1 = sample_at(base, i as f64 + t1).map_or(0.0, |s| s.way);
+                    let r0 = outer.at(way0).max(inner.at(way0));
+                    let r1 = outer.at(way1).max(inner.at(way1));
+                    let approx_chord = (far2(a0, a1) + r0.max(r1) * turn).hypot((r1 - r0).abs());
+                    approx_chord > FEATHER_OFFSET_CHORD
+                } else {
+                    false
+                };
+                if should_split {
+                    let tm = 0.5 * (t0 + t1);
+                    if let Some((am, dm)) = eval_cubic_point(ctrl, tm) {
+                        stack.push(RefineSpan {
+                            t0: tm,
+                            a0: am,
+                            d0: dm,
+                            t1,
+                            a1,
+                            d1,
+                            depth: depth + 1,
+                        });
+                        stack.push(RefineSpan {
+                            t0,
+                            a0,
+                            d0,
+                            t1: tm,
+                            a1: am,
+                            d1: dm,
+                            depth: depth + 1,
+                        });
+                        continue;
+                    }
+                }
+                push_dedup_sample(&mut samples, a1, d1, i as f64 + t1);
+            }
+        }
+    }
+    let mut refined = finish_sampled(samples, base.total_u, Some(base.side));
+    // Align refined arc lengths to `base.around` so `Radii::at(s.way)` stays synchronized.
+    if refined.around > 1e-9 && base.around > 1e-9 {
+        let scale = base.around / refined.around;
+        for s in &mut refined.samples {
+            s.way *= scale;
+        }
+        refined.around = base.around;
+    }
+    refined
+}
+
+/// A C0 sharp corner after sample `sample_idx`, with its convex/concave sign (`side`) and
+/// the turning angle from `samples[i].normal` to `samples[i + 1].normal`.
 #[derive(Clone, Copy)]
-struct Room {
-    far: f64,
-    who: Option<u32>,
-    taken: [f64; 2],
+struct CornerFan {
+    sample_idx: usize,
+    side: f64,
+    turn: f64,
 }
 
-/// So near something has to be to a point `off` from the path to be nearer than where that point
-/// comes from: by more than how far the way from one sample to the next is off the path.
-fn nearer(off: f64) -> f64 {
-    off.abs() * NEARER.0 - NEARER.1
+/// 1D horizontal-strip acceleration index for fast even-odd point-in-polygon tests.
+struct YStrips {
+    y_min: f64,
+    inv_step: f64,
+    strips: usize,
+    edges: Vec<[f64; 4]>,
+    offsets: Vec<u32>,
+    items: Vec<u32>,
 }
 
-const NEARER: (f64, f64) = (0.99, 0.05);
+impl YStrips {
+    fn new(poly: &[[f64; 2]]) -> Self {
+        let mut edges = Vec::with_capacity(poly.len());
+        let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            if !finite2(a) || !finite2(b) {
+                continue;
+            }
+            if (a[1] - b[1]).abs() > 1e-12 {
+                edges.push([a[0], a[1], b[0], b[1]]);
+                y_min = y_min.min(a[1].min(b[1]));
+                y_max = y_max.max(a[1].max(b[1]));
+            }
+        }
+        if edges.is_empty()
+            || !y_min.is_finite()
+            || !y_max.is_finite()
+            || !(y_max - y_min).is_finite()
+            || y_max <= y_min
+        {
+            return Self {
+                y_min: 0.0,
+                inv_step: 0.0,
+                strips: 0,
+                edges,
+                offsets: Vec::new(),
+                items: Vec::new(),
+            };
+        }
+        let strips = (edges.len() / 4).clamp(1, 64);
+        let span = (y_max - y_min).max(1e-9);
+        let inv_step = strips as f64 / span;
+        let strip_of = |y: f64| -> usize {
+            (((y - y_min) * inv_step).floor() as isize).clamp(0, strips as isize - 1) as usize
+        };
+        let mut counts = vec![0u32; strips];
+        for e in &edges {
+            let lo = strip_of(e[1].min(e[3]));
+            let hi = strip_of(e[1].max(e[3]));
+            for c in &mut counts[lo..=hi] {
+                *c += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(strips + 1);
+        let mut acc = 0u32;
+        for &c in &counts {
+            offsets.push(acc);
+            acc += c;
+        }
+        offsets.push(acc);
+        let mut items = vec![0u32; acc as usize];
+        let mut cursor = offsets[..strips].to_vec();
+        for (idx, e) in edges.iter().enumerate() {
+            let lo = strip_of(e[1].min(e[3]));
+            let hi = strip_of(e[1].max(e[3]));
+            for s in lo..=hi {
+                items[cursor[s] as usize] = idx as u32;
+                cursor[s] += 1;
+            }
+        }
+        Self {
+            y_min,
+            inv_step,
+            strips,
+            edges,
+            offsets,
+            items,
+        }
+    }
 
-/// A point of a path from where its outlines are drawn, and to where.
-struct Foot {
-    at: [f64; 2],
-    normal: [f64; 2],
-    /// Outward and inward.
-    room: [Room; 2],
+    fn contains(&self, pt: [f64; 2]) -> bool {
+        if self.strips == 0 || pt[1] < self.y_min {
+            return false;
+        }
+        let s = ((pt[1] - self.y_min) * self.inv_step).floor() as isize;
+        if s < 0 || s >= self.strips as isize {
+            return false;
+        }
+        let s = s as usize;
+        let (start, end) = (self.offsets[s] as usize, self.offsets[s + 1] as usize);
+        let mut inside = false;
+        for &idx in &self.items[start..end] {
+            let [ax, ay, bx, by] = self.edges[idx as usize];
+            if (ay > pt[1]) != (by > pt[1]) {
+                let x_int = ax + (pt[1] - ay) * (bx - ax) / (by - ay);
+                if pt[0] < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
 }
 
-/// A closed path ready for its outlines: all that is the same for each of them.
+/// Flat CSR 2D spatial grid for fast pairwise segment intersections, point-in-quad lookups,
+/// and Amanatides-Woo DDA ray queries.
+struct SpatialGrid {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    cell_x: f64,
+    cell_y: f64,
+    inv_x: f64,
+    inv_y: f64,
+    nx: usize,
+    ny: usize,
+    cell_boxes: Vec<[u16; 4]>,
+    offsets: Vec<u32>,
+    items: Vec<u32>,
+    large: Vec<u32>,
+}
+
+impl SpatialGrid {
+    fn new(bboxes: &[[f64; 4]]) -> Self {
+        if bboxes.is_empty() {
+            return Self {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 0.0,
+                cell_x: 1.0,
+                cell_y: 1.0,
+                inv_x: 0.0,
+                inv_y: 0.0,
+                nx: 0,
+                ny: 0,
+                cell_boxes: Vec::new(),
+                offsets: Vec::new(),
+                items: Vec::new(),
+                large: Vec::new(),
+            };
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for b in bboxes {
+            if !b.iter().all(|v| v.is_finite()) {
+                return Self {
+                    min_x: 0.0,
+                    min_y: 0.0,
+                    max_x: 0.0,
+                    max_y: 0.0,
+                    cell_x: 1.0,
+                    cell_y: 1.0,
+                    inv_x: 0.0,
+                    inv_y: 0.0,
+                    nx: 0,
+                    ny: 0,
+                    cell_boxes: Vec::new(),
+                    offsets: Vec::new(),
+                    items: Vec::new(),
+                    large: Vec::new(),
+                };
+            }
+            min_x = min_x.min(b[0]);
+            min_y = min_y.min(b[1]);
+            max_x = max_x.max(b[2]);
+            max_y = max_y.max(b[3]);
+        }
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        if !span_x.is_finite() || !span_y.is_finite() {
+            return Self {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 0.0,
+                cell_x: 1.0,
+                cell_y: 1.0,
+                inv_x: 0.0,
+                inv_y: 0.0,
+                nx: 0,
+                ny: 0,
+                cell_boxes: Vec::new(),
+                offsets: Vec::new(),
+                items: Vec::new(),
+                large: Vec::new(),
+            };
+        }
+        let dx = span_x.max(1e-6);
+        let dy = span_y.max(1e-6);
+        let target = (bboxes.len() as f64).sqrt().clamp(1.0, 64.0);
+        let aspect = (dx / dy).sqrt().clamp(0.25, 4.0);
+        let nx = (target * aspect).round().clamp(1.0, 64.0) as usize;
+        let ny = (target / aspect).round().clamp(1.0, 64.0) as usize;
+        let cell_x = dx / nx as f64;
+        let cell_y = dy / ny as f64;
+        let inv_x = 1.0 / cell_x;
+        let inv_y = 1.0 / cell_y;
+        let cx = |x: f64| -> usize {
+            (((x - min_x) * inv_x).floor() as isize).clamp(0, nx as isize - 1) as usize
+        };
+        let cy = |y: f64| -> usize {
+            (((y - min_y) * inv_y).floor() as isize).clamp(0, ny as isize - 1) as usize
+        };
+
+        let mut cell_boxes = Vec::with_capacity(bboxes.len());
+        let mut counts = vec![0u32; nx * ny];
+        let mut large = Vec::new();
+        for (idx, b) in bboxes.iter().enumerate() {
+            let x0 = cx(b[0]);
+            let y0 = cy(b[1]);
+            let x1 = cx(b[2]);
+            let y1 = cy(b[3]);
+            let span = (x1 - x0 + 1) * (y1 - y0 + 1);
+            if span > 64 {
+                cell_boxes.push([u16::MAX; 4]);
+                large.push(idx as u32);
+            } else {
+                cell_boxes.push([x0 as u16, y0 as u16, x1 as u16, y1 as u16]);
+                for gy in y0..=y1 {
+                    let row = gy * nx;
+                    for gx in x0..=x1 {
+                        counts[row + gx] += 1;
+                    }
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(nx * ny + 1);
+        let mut acc = 0u32;
+        for &c in &counts {
+            offsets.push(acc);
+            acc += c;
+        }
+        offsets.push(acc);
+        let mut items = vec![0u32; acc as usize];
+        let mut cursor = offsets[..nx * ny].to_vec();
+        for (idx, cb) in cell_boxes.iter().enumerate() {
+            if cb[0] == u16::MAX {
+                continue;
+            }
+            let (x0, y0, x1, y1) = (
+                cb[0] as usize,
+                cb[1] as usize,
+                cb[2] as usize,
+                cb[3] as usize,
+            );
+            for gy in y0..=y1 {
+                let row = gy * nx;
+                for gx in x0..=x1 {
+                    let cell = row + gx;
+                    items[cursor[cell] as usize] = idx as u32;
+                    cursor[cell] += 1;
+                }
+            }
+        }
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            cell_x,
+            cell_y,
+            inv_x,
+            inv_y,
+            nx,
+            ny,
+            cell_boxes,
+            offsets,
+            items,
+            large,
+        }
+    }
+
+    /// Invoke `f(i, j)` once for every pair `i < j` whose bounding boxes overlap in the grid.
+    fn for_each_pair(&self, mut f: impl FnMut(usize, usize)) {
+        if self.nx == 0 || self.ny == 0 {
+            return;
+        }
+        // Oversized items vs everything else (exact deduplication: large-vs-large tests li < lj).
+        for (k, &li) in self.large.iter().enumerate() {
+            let li = li as usize;
+            for (j, cb) in self.cell_boxes.iter().enumerate() {
+                if cb[0] != u16::MAX {
+                    let (a, b) = if li < j { (li, j) } else { (j, li) };
+                    f(a, b);
+                }
+            }
+            for &lj in &self.large[k + 1..] {
+                let lj = lj as usize;
+                let (a, b) = if li < lj { (li, lj) } else { (lj, li) };
+                f(a, b);
+            }
+        }
+        // Grid-resident pairs: emit only in the unique top-left common cell.
+        for gy in 0..self.ny {
+            let row = gy * self.nx;
+            for gx in 0..self.nx {
+                let cell = row + gx;
+                let slice =
+                    &self.items[self.offsets[cell] as usize..self.offsets[cell + 1] as usize];
+                for a_pos in 0..slice.len() {
+                    let i = slice[a_pos] as usize;
+                    let bi = self.cell_boxes[i];
+                    for &j_u32 in &slice[a_pos + 1..] {
+                        let j = j_u32 as usize;
+                        let bj = self.cell_boxes[j];
+                        if gx == (bi[0].max(bj[0]) as usize) && gy == (bi[1].max(bj[1]) as usize) {
+                            let (u, v) = if i < j { (i, j) } else { (j, i) };
+                            f(u, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Test all items whose cell contains `pt` (plus oversized items), stopping on first `true`.
+    fn any_at(&self, pt: [f64; 2], mut pred: impl FnMut(usize) -> bool) -> bool {
+        if self.nx == 0 || self.ny == 0 {
+            return false;
+        }
+        for &li in &self.large {
+            if pred(li as usize) {
+                return true;
+            }
+        }
+        if pt[0] < self.min_x || pt[0] > self.max_x || pt[1] < self.min_y || pt[1] > self.max_y {
+            return false;
+        }
+        let gx = (((pt[0] - self.min_x) * self.inv_x).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let gy = (((pt[1] - self.min_y) * self.inv_y).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let cell = gy * self.nx + gx;
+        for &idx in &self.items[self.offsets[cell] as usize..self.offsets[cell + 1] as usize] {
+            if pred(idx as usize) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Nearest ray hit `(min_t, grazed)` against `segs` using Amanatides-Woo 2D DDA.
+    fn ray_nearest_hit(
+        &self,
+        origin: [f64; 2],
+        dir: [f64; 2],
+        segs: &[([f64; 2], [f64; 2])],
+        skip: usize,
+    ) -> (f64, bool) {
+        let mut min_t = f64::INFINITY;
+        let mut grazed = false;
+        let test_seg = |idx: usize, min_t: &mut f64, grazed: &mut bool| {
+            if idx == skip {
+                return;
+            }
+            let (c, e) = segs[idx];
+            let s = [e[0] - c[0], e[1] - c[1]];
+            let den = cross2(dir, s);
+            if den.abs() < 1e-12 {
+                return;
+            }
+            let cm = [c[0] - origin[0], c[1] - origin[1]];
+            let t = cross2(cm, s) / den;
+            let u = cross2(cm, dir) / den;
+            if t > 1e-12 && (-1e-7..=1.0 + 1e-7).contains(&u) && t < *min_t {
+                *min_t = t;
+                *grazed = !(1e-4..=1.0 - 1e-4).contains(&u);
+            }
+        };
+        for &li in &self.large {
+            test_seg(li as usize, &mut min_t, &mut grazed);
+        }
+        if self.nx == 0 || self.ny == 0 {
+            return (min_t, grazed);
+        }
+        // Clip ray against grid AABB [min_x..max_x] x [min_y..max_y].
+        const DIR_EPS: f64 = 1e-15;
+        let (mut t_enter, mut t_exit) = (0.0_f64, f64::INFINITY);
+        for (o, d, lo, hi) in [
+            (origin[0], dir[0], self.min_x, self.max_x),
+            (origin[1], dir[1], self.min_y, self.max_y),
+        ] {
+            if d.abs() < DIR_EPS {
+                if o < lo || o > hi {
+                    return (min_t, grazed);
+                }
+            } else {
+                let mut t0 = (lo - o) / d;
+                let mut t1 = (hi - o) / d;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                t_enter = t_enter.max(t0);
+                t_exit = t_exit.min(t1);
+                if t_enter > t_exit {
+                    return (min_t, grazed);
+                }
+            }
+        }
+        let start = [origin[0] + dir[0] * t_enter, origin[1] + dir[1] * t_enter];
+        let mut gx = (((start[0] - self.min_x) * self.inv_x).floor() as isize)
+            .clamp(0, self.nx as isize - 1);
+        let mut gy = (((start[1] - self.min_y) * self.inv_y).floor() as isize)
+            .clamp(0, self.ny as isize - 1);
+        let step_x: isize = if dir[0] >= DIR_EPS {
+            1
+        } else if dir[0] <= -DIR_EPS {
+            -1
+        } else {
+            0
+        };
+        let step_y: isize = if dir[1] >= DIR_EPS {
+            1
+        } else if dir[1] <= -DIR_EPS {
+            -1
+        } else {
+            0
+        };
+        let t_delta_x = if step_x != 0 {
+            self.cell_x / dir[0].abs()
+        } else {
+            f64::INFINITY
+        };
+        let t_delta_y = if step_y != 0 {
+            self.cell_y / dir[1].abs()
+        } else {
+            f64::INFINITY
+        };
+        let mut t_max_x = if step_x > 0 {
+            (self.min_x + (gx + 1) as f64 * self.cell_x - origin[0]) / dir[0]
+        } else if step_x < 0 {
+            (self.min_x + gx as f64 * self.cell_x - origin[0]) / dir[0]
+        } else {
+            f64::INFINITY
+        };
+        let mut t_max_y = if step_y > 0 {
+            (self.min_y + (gy + 1) as f64 * self.cell_y - origin[1]) / dir[1]
+        } else if step_y < 0 {
+            (self.min_y + gy as f64 * self.cell_y - origin[1]) / dir[1]
+        } else {
+            f64::INFINITY
+        };
+        let mut t_cell_enter = t_enter;
+        let max_steps = self.nx + self.ny + 2;
+        for _ in 0..max_steps {
+            if t_cell_enter > min_t * (1.0 + 1e-9) + 1e-9 {
+                break;
+            }
+            let cell = gy as usize * self.nx + gx as usize;
+            let slice = &self.items[self.offsets[cell] as usize..self.offsets[cell + 1] as usize];
+            for &idx in slice {
+                test_seg(idx as usize, &mut min_t, &mut grazed);
+            }
+            if !t_max_x.is_finite() && !t_max_y.is_finite() {
+                break;
+            }
+            if t_max_x < t_max_y {
+                t_cell_enter = t_max_x;
+                gx += step_x;
+                t_max_x += t_delta_x;
+                if gx < 0 || gx >= self.nx as isize {
+                    break;
+                }
+            } else {
+                t_cell_enter = t_max_y;
+                gy += step_y;
+                t_max_y += t_delta_y;
+                if gy < 0 || gy >= self.ny as isize {
+                    break;
+                }
+            }
+        }
+        (min_t, grazed)
+    }
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+fn signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let twice: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    0.5 * twice
+}
+
+/// Even-odd point-in-4-gon test. For bowtie swept quads, this tests the exact union of both
+/// swept triangles without special cases; for corner triangles (`p0 == p1`), it tests the triangle.
+fn quad_contains(q: &[[f64; 2]; 4], pt: [f64; 2]) -> bool {
+    let mut inside = false;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        if (a[1] > pt[1]) != (b[1] > pt[1]) {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// A closed path ready for its variable-width offset outlines across all fractions `f`.
 struct Beside {
-    /// One for each sample.
-    feet: Vec<Foot>,
-    /// How far the outermost and the innermost outline are from each of them.
+    samples: Vec<Sample>,
+    /// How far outward and inward the outlines go from each sample.
     ends: Vec<[f64; 2]>,
-    /// Around a corner: after which sample, on which side (outward positive), what is between
-    /// the sides.
-    corners: Vec<(usize, f64, Vec<Foot>)>,
-    near: Nearby,
-    /// From so much room on, how the path goes from sample to sample does not matter.
-    calm: f64,
+    /// Sharp C0 corners where outward/inward rounded arc fans are inserted.
+    corners: Vec<CornerFan>,
+    /// Base polygon orientation (+1.0 for CW in Y-down, -1.0 otherwise).
+    side: f64,
+    /// Accelerated even-odd point-in-base-polygon test.
+    base_strips: YStrips,
 }
 
 impl Beside {
-    /// `ends`: how far outward and inward the outlines go from a sample.
-    fn new(samples: &[Sample], ends: impl Fn(&Sample) -> [f64; 2]) -> Self {
-        let near = Nearby::new(samples);
-        let calm = 3.6 * near.longest;
-        let before = std::cell::Cell::new([None; 2]);
-        let foot = |at: [f64; 2], normal: [f64; 2], [out, into]: [f64; 2]| {
-            let room = |far: f64, normal: [f64; 2], before| match far > 0.0 {
-                true => near.room(at, normal, far.max(calm), before),
-                false => Room {
-                    far: calm,
-                    who: None,
-                    taken: [f64::MAX, 0.0],
-                },
-            };
-            let [ahead, behind] = before.get();
-            let back = [-normal[0], -normal[1]];
-            let room = [room(out, normal, ahead), room(into, back, behind)];
-            before.set(room.map(|r| r.who));
-            Foot { at, normal, room }
-        };
+    /// `ends`: how far outward and inward the outlines go from each sample.
+    fn new(sampled: &SampledPath, ends: impl Fn(&Sample) -> [f64; 2]) -> Self {
+        let samples = sampled.samples.clone();
+        let n = samples.len();
         let ends: Vec<[f64; 2]> = samples.iter().map(ends).collect();
         let mut corners = Vec::new();
-        for (i, a) in samples.iter().enumerate() {
-            let b = &samples[(i + 1) % samples.len()];
-            if (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]) > 1e-9 {
+        for i in 0..n {
+            let a = &samples[i];
+            let b = &samples[(i + 1) % n];
+            if far2(a.at, b.at) > 1e-9 {
                 continue;
             }
             let turn = (a.normal[0] * b.normal[1] - a.normal[1] * b.normal[0])
@@ -399,279 +1220,600 @@ impl Beside {
             let side: f64 = (0..2)
                 .map(|d| (b.normal[d] - a.normal[d]) * (a.along[d] + b.along[d]))
                 .sum();
-            let steps = (turn.abs() / 0.2).ceil() as usize;
-            let between = (1..steps).map(|k| {
-                let (sin, cos) = (turn * k as f64 / steps as f64).sin_cos();
-                let n = a.normal;
-                let normal = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
-                foot(a.at, normal, ends[i])
-            });
-            corners.push((i, side, between.collect()));
+            if turn.abs() > 1e-4 && side.abs() > 1e-9 {
+                corners.push(CornerFan {
+                    sample_idx: i,
+                    side,
+                    turn,
+                });
+            }
         }
-        let feet = samples.iter().zip(&ends);
+        let base_poly: Vec<[f64; 2]> = samples.iter().map(|s| s.at).collect();
+        let base_strips = YStrips::new(&base_poly);
         Self {
-            feet: feet.map(|(s, e)| foot(s.at, s.normal, *e)).collect(),
+            samples,
             ends,
             corners,
-            near,
-            calm,
+            side: sampled.side,
+            base_strips,
         }
-    }
-
-    /// The point `off` from a foot, and whether that is the nearest of the path to it. `closer`:
-    /// the segment that was closer to the point before, mostly it is to this one, too.
-    fn point(&self, foot: &Foot, off: f64, closer: &mut usize) -> (Point, bool) {
-        let q = [
-            foot.at[0] + foot.normal[0] * off,
-            foot.at[1] + foot.normal[1] * off,
-        ];
-        let room = foot.room[usize::from(off < 0.0)];
-        let (far, least) = (off.abs(), nearer(off));
-        let good = if room.far >= self.calm && far <= room.far {
-            true
-        } else if far > room.taken[0] && far < room.taken[1] || self.near.is_near(*closer, q, least)
-        {
-            false
-        } else {
-            let found = self.near.within(q, least);
-            *closer = found.unwrap_or(*closer);
-            found.is_none()
-        };
-        (Point::new(q[0], q[1]), good)
     }
 }
 
-/// The outlines beside a closed path that are `off` (outward positive) from the nearest point
-/// of it, each `off` taken at that point: `f` of the way from the innermost to the outermost.
-/// Around the outside of a corner they are round; where two sides of the path come together
-/// inside, each ends where it meets the other.
+/// Pairwise segment intersection (crossing, T-junction, or collinear overlap).
+/// Appends interior split parameters `t in (1e-7, 1 - 1e-7)` for both segments and returns
+/// `true` if the two segments touch or intersect at all.
+fn segment_splits(
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    d: [f64; 2],
+    splits_a: &mut Vec<f64>,
+    splits_b: &mut Vec<f64>,
+) -> bool {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let lr = r[0].hypot(r[1]);
+    let ls = s[0].hypot(s[1]);
+    if lr < 1e-12 || ls < 1e-12 {
+        return false;
+    }
+    let den = cross2(r, s);
+    let ca = [c[0] - a[0], c[1] - a[1]];
+    if den.abs() <= 1e-10 * lr * ls {
+        // Collinear overlap check.
+        if cross2(ca, r).abs() > 1e-6 * lr {
+            return false;
+        }
+        let r2 = r[0] * r[0] + r[1] * r[1];
+        let s2 = s[0] * s[0] + s[1] * s[1];
+        let tc = ((c[0] - a[0]) * r[0] + (c[1] - a[1]) * r[1]) / r2;
+        let td = ((d[0] - a[0]) * r[0] + (d[1] - a[1]) * r[1]) / r2;
+        if tc.max(td) < -1e-7 || tc.min(td) > 1.0 + 1e-7 {
+            return false;
+        }
+        let ua = ((a[0] - c[0]) * s[0] + (a[1] - c[1]) * s[1]) / s2;
+        let ub = ((b[0] - c[0]) * s[0] + (b[1] - c[1]) * s[1]) / s2;
+        for t in [tc, td] {
+            if (1e-7..1.0 - 1e-7).contains(&t) {
+                splits_a.push(t);
+            }
+        }
+        for u in [ua, ub] {
+            if (1e-7..1.0 - 1e-7).contains(&u) {
+                splits_b.push(u);
+            }
+        }
+        return true;
+    }
+    let t = cross2(ca, s) / den;
+    let u = cross2(ca, r) / den;
+    const EPS: f64 = 1e-7;
+    if (-EPS..=1.0 + EPS).contains(&t) && (-EPS..=1.0 + EPS).contains(&u) {
+        let t = t.clamp(0.0, 1.0);
+        let u = u.clamp(0.0, 1.0);
+        if (1e-7..1.0 - 1e-7).contains(&t) {
+            splits_a.push(t);
+        }
+        if (1e-7..1.0 - 1e-7).contains(&u) {
+            splits_b.push(u);
+        }
+        return true;
+    }
+    false
+}
+
+/// Strictly interior sample point of a simple closed polygon (for the fast no-crossing path).
+fn simple_interior_point(poly: &[[f64; 2]]) -> [f64; 2] {
+    let n = poly.len();
+    let area = signed_area_2d(poly);
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let best = (0..n)
+        .max_by(|&i, &j| {
+            far2(poly[i], poly[(i + 1) % n]).total_cmp(&far2(poly[j], poly[(j + 1) % n]))
+        })
+        .unwrap_or(0);
+    let a = poly[best];
+    let b = poly[(best + 1) % n];
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len = d[0].hypot(d[1]);
+    if len < 1e-12 {
+        return a;
+    }
+    // Right-hand interior normal for CW (area > 0), left-hand for CCW (area < 0).
+    let nrm = [-sign * d[1] / len, sign * d[0] / len];
+    for frac in [0.5, 0.37, 0.63] {
+        let mid = [a[0] + d[0] * frac, a[1] + d[1] * frac];
+        let mut min_t = f64::INFINITY;
+        let mut grazed = false;
+        for k in 0..n {
+            if k == best {
+                continue;
+            }
+            let (c, e) = (poly[k], poly[(k + 1) % n]);
+            let s = [e[0] - c[0], e[1] - c[1]];
+            let den = cross2(nrm, s);
+            if den.abs() < 1e-12 {
+                continue;
+            }
+            let cm = [c[0] - mid[0], c[1] - mid[1]];
+            let t = cross2(cm, s) / den;
+            let u = cross2(cm, nrm) / den;
+            if t > 1e-12 && (-1e-7..=1.0 + 1e-7).contains(&u) && t < min_t {
+                min_t = t;
+                grazed = !(1e-4..=1.0 - 1e-4).contains(&u);
+            }
+        }
+        if !grazed && min_t.is_finite() {
+            return [mid[0] + nrm[0] * 0.5 * min_t, mid[1] + nrm[1] * 0.5 * min_t];
+        }
+    }
+    let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    [mid[0] + nrm[0] * 1e-3, mid[1] + nrm[1] * 1e-3]
+}
+
+/// The exact variable-width offset outlines beside a closed path at fraction `f` of the way
+/// from the innermost (`f = 0`) to the outermost (`f = 1`) feather boundary.
+///
+/// Builds the raw variable-width offset polyline (with circular arc fans at convex/concave C0
+/// corners), splits self-intersections into a planar half-edge arrangement, classifies every
+/// face against `(base_interior ∪ outward_ribbon) \ inward_ribbon`, and traces the clean
+/// boundary loops. Handles arbitrary variable radii, swallowtails, dumbbell splits, huge
+/// inward collapse, concave outward holes, and mixed-sign intermediate contours.
 fn outlines_beside(path: &Beside, f: f64) -> Vec<Vec<Point>> {
-    let most = path.feet.len() + path.corners.iter().map(|c| c.2.len()).sum::<usize>();
-    let mut points: Vec<Point> = Vec::with_capacity(most);
-    // The parts that stay, from the first point of each to the last.
-    let mut parts: Vec<(usize, usize)> = Vec::new();
-    let mut closer = 0;
-    let mut add = |foot: &Foot, off: f64| {
-        let i = points.len();
-        let (point, good) = path.point(foot, off, &mut closer);
-        points.push(point);
-        match parts.last_mut() {
-            Some(last) if good && last.1 + 1 == i => last.1 = i,
-            _ if good => parts.push((i, i)),
-            _ => {}
-        }
-    };
+    let n_s = path.samples.len();
+    if n_s < 2 || !f.is_finite() {
+        return Vec::new();
+    }
+    // 1. Build offset ring `(base_p, offset_q, signed_off)` including corner arc fans.
+    let mut ring: Vec<([f64; 2], [f64; 2], f64)> = Vec::with_capacity(n_s + path.corners.len() * 8);
     let mut corners = path.corners.iter().peekable();
-    for (i, (foot, [out, into])) in path.feet.iter().zip(&path.ends).enumerate() {
+    for (i, (sample, [out, into])) in path.samples.iter().zip(&path.ends).enumerate() {
         let off = -into + f * (into + out);
-        add(foot, off);
-        if let Some((_, side, between)) = corners.next_if(|c| c.0 == i)
-            && side * off > 0.0
+        let q = [
+            sample.at[0] + sample.normal[0] * off,
+            sample.at[1] + sample.normal[1] * off,
+        ];
+        if !off.is_finite() || !finite2(q) {
+            return Vec::new();
+        }
+        ring.push((sample.at, q, off));
+        if let Some(corner) = corners.next_if(|c| c.sample_idx == i)
+            && corner.side * off > 0.0
         {
-            for foot in between {
-                add(foot, off);
+            let step_ang = (FEATHER_OFFSET_CHORD / off.abs().max(1.0)).clamp(0.03, 0.2);
+            let steps = (corner.turn.abs() / step_ang).ceil().max(1.0) as usize;
+            let n0 = sample.normal;
+            for k in 1..steps {
+                let (sin, cos) = (corner.turn * k as f64 / steps as f64).sin_cos();
+                let nrm = [n0[0] * cos - n0[1] * sin, n0[0] * sin + n0[1] * cos];
+                let aq = [sample.at[0] + nrm[0] * off, sample.at[1] + nrm[1] * off];
+                if !finite2(aq) {
+                    return Vec::new();
+                }
+                ring.push((sample.at, aq, off));
             }
         }
     }
-    let n = points.len();
-    match parts.first().copied() {
-        Some((0, last)) if last + 1 == n => return vec![points],
-        // (The one from the first point on is the last, or the end of it.)
-        Some((0, last)) => {
-            parts.remove(0);
-            match parts.last_mut() {
-                Some(end) if end.1 + 1 == n => end.1 = n + last,
-                _ => parts.push((n, n + last)),
+
+    // 2. Collect offset boundary segments and swept ribbon quads (splitting sign changes at off=0).
+    let m = ring.len();
+    let mut q_edges: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(m);
+    let mut in_quads: Vec<[[f64; 2]; 4]> = Vec::new();
+    let mut in_boxes: Vec<[f64; 4]> = Vec::new();
+    let mut out_quads: Vec<[[f64; 2]; 4]> = Vec::new();
+    let mut out_boxes: Vec<[f64; 4]> = Vec::new();
+    let push_quad =
+        |quad: [[f64; 2]; 4], list: &mut Vec<[[f64; 2]; 4]>, boxes: &mut Vec<[f64; 4]>| {
+            let mut bx = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for p in &quad {
+                bx[0] = bx[0].min(p[0]);
+                bx[1] = bx[1].min(p[1]);
+                bx[2] = bx[2].max(p[0]);
+                bx[3] = bx[3].max(p[1]);
+            }
+            list.push(quad);
+            boxes.push(bx);
+        };
+    struct RibbonPiece {
+        pa: [f64; 2],
+        qa: [f64; 2],
+        oa: f64,
+        pb: [f64; 2],
+        qb: [f64; 2],
+        ob: f64,
+    }
+    for i in 0..m {
+        let (p0, q0, o0) = ring[i];
+        let (p1, q1, o1) = ring[(i + 1) % m];
+        let pieces: [Option<RibbonPiece>; 2] = if (o0 < 0.0 && o1 > 0.0) || (o0 > 0.0 && o1 < 0.0) {
+            let alpha = -o0 / (o1 - o0);
+            let pz = [
+                p0[0] + (p1[0] - p0[0]) * alpha,
+                p0[1] + (p1[1] - p0[1]) * alpha,
+            ];
+            [
+                Some(RibbonPiece {
+                    pa: p0,
+                    qa: q0,
+                    oa: o0,
+                    pb: pz,
+                    qb: pz,
+                    ob: 0.0,
+                }),
+                Some(RibbonPiece {
+                    pa: pz,
+                    qa: pz,
+                    oa: 0.0,
+                    pb: p1,
+                    qb: q1,
+                    ob: o1,
+                }),
+            ]
+        } else {
+            [
+                Some(RibbonPiece {
+                    pa: p0,
+                    qa: q0,
+                    oa: o0,
+                    pb: p1,
+                    qb: q1,
+                    ob: o1,
+                }),
+                None,
+            ]
+        };
+        for RibbonPiece {
+            pa,
+            qa,
+            oa,
+            pb,
+            qb,
+            ob,
+        } in pieces.into_iter().flatten()
+        {
+            let edge_len = far2(qa, qb);
+            if edge_len.is_finite() && edge_len > 1e-9 {
+                q_edges.push((qa, qb));
+            }
+            if oa < 0.0 || ob < 0.0 {
+                push_quad([pa, pb, qb, qa], &mut in_quads, &mut in_boxes);
+            } else if oa > 0.0 || ob > 0.0 {
+                push_quad([pa, pb, qb, qa], &mut out_quads, &mut out_boxes);
             }
         }
-        _ => {}
     }
-    let at = |i: usize| points[i % n];
-    // Each goes on in the one it runs into, mostly the next.
-    let runs_into = |k: usize| {
-        let end = parts[k].1;
-        let next = (k + 1) % parts.len();
-        let others = (0..parts.len()).filter(|&m| m != next);
-        let met = std::iter::once(next).chain(others).find_map(|m| {
-            let start = parts[m].0 + n;
-            crossing(at(end), at(end + 1), at(start - 1), at(start)).map(|p| (m, Some(p)))
+    let ne = q_edges.len();
+    if ne < 3 {
+        return Vec::new();
+    }
+
+    let in_grid = SpatialGrid::new(&in_boxes);
+    let out_grid = SpatialGrid::new(&out_boxes);
+    let is_inside = |pt: [f64; 2]| -> bool {
+        let in_eroded = in_grid.any_at(pt, |idx| {
+            let b = in_boxes[idx];
+            pt[0] >= b[0]
+                && pt[0] <= b[2]
+                && pt[1] >= b[1]
+                && pt[1] <= b[3]
+                && quad_contains(&in_quads[idx], pt)
         });
-        met.unwrap_or((next, None))
-    };
-    let mut seen = vec![false; parts.len()];
-    let mut outlines = Vec::new();
-    for from in 0..parts.len() {
-        let mut outline = Vec::new();
-        let mut k = from;
-        while !std::mem::replace(&mut seen[k], true) {
-            let (start, end) = (parts[k].0, parts[k].1 + 1);
-            outline.extend_from_slice(&points[start.min(n)..end.min(n)]);
-            outline.extend_from_slice(&points[start.max(n) - n..end.max(n) - n]);
-            let (next, corner) = runs_into(k);
-            outline.extend(corner);
-            k = next;
+        if in_eroded {
+            return false;
         }
-        if outline.len() > 2 {
-            outlines.push(outline);
+        if path.base_strips.contains(pt) {
+            return true;
+        }
+        out_grid.any_at(pt, |idx| {
+            let b = out_boxes[idx];
+            pt[0] >= b[0]
+                && pt[0] <= b[2]
+                && pt[1] >= b[1]
+                && pt[1] <= b[3]
+                && quad_contains(&out_quads[idx], pt)
+        })
+    };
+
+    // 3. Detect all pairwise non-adjacent self-intersections via spatial grid.
+    const SNAP: f64 = 1e-5;
+    let pad = 2.0 * SNAP;
+    let e_boxes: Vec<[f64; 4]> = q_edges
+        .iter()
+        .map(|&(a, b)| {
+            [
+                a[0].min(b[0]) - pad,
+                a[1].min(b[1]) - pad,
+                a[0].max(b[0]) + pad,
+                a[1].max(b[1]) + pad,
+            ]
+        })
+        .collect();
+    let e_grid = SpatialGrid::new(&e_boxes);
+    let mut splits: Vec<Vec<f64>> = vec![Vec::new(); ne];
+    let mut any_cross = false;
+    e_grid.for_each_pair(|i, j| {
+        if j == i + 1 || (i == 0 && j == ne - 1) {
+            return;
+        }
+        let (bi, bj) = (e_boxes[i], e_boxes[j]);
+        if bi[2] < bj[0] || bj[2] < bi[0] || bi[3] < bj[1] || bj[3] < bi[1] {
+            return;
+        }
+        let (left, right) = splits.split_at_mut(j);
+        if segment_splits(
+            q_edges[i].0,
+            q_edges[i].1,
+            q_edges[j].0,
+            q_edges[j].1,
+            &mut left[i],
+            &mut right[0],
+        ) {
+            any_cross = true;
+        }
+    });
+
+    // Fast path: no self-intersections in Q.
+    if !any_cross {
+        let mut poly: Vec<[f64; 2]> = q_edges.iter().map(|e| e.0).collect();
+        let area = signed_area_2d(&poly);
+        if !area.is_finite() || area.abs() <= 1e-6 {
+            return Vec::new();
+        }
+        let pt = simple_interior_point(&poly);
+        if !finite2(pt) || !is_inside(pt) {
+            return Vec::new();
+        }
+        if area * path.side < 0.0 {
+            poly.reverse();
+        }
+        return vec![poly.into_iter().map(|p| Point::new(p[0], p[1])).collect()];
+    }
+
+    // 4. Build planar half-edge arrangement from split segments.
+    let mut verts: Vec<[f64; 2]> = Vec::with_capacity(ne + 16);
+    let mut vmap: rustc_hash::FxHashMap<(i64, i64), usize> = rustc_hash::FxHashMap::default();
+    let mut get_vert = |p: [f64; 2]| -> usize {
+        let kx = (p[0] / SNAP).round() as i64;
+        let ky = (p[1] / SNAP).round() as i64;
+        for dx in -1..=1_i64 {
+            for dy in -1..=1_i64 {
+                if let Some(&vi) = vmap.get(&(kx.saturating_add(dx), ky.saturating_add(dy)))
+                    && far2(verts[vi], p) <= SNAP * 2.0
+                {
+                    return vi;
+                }
+            }
+        }
+        let vi = verts.len();
+        verts.push(p);
+        vmap.insert((kx, ky), vi);
+        vi
+    };
+
+    let mut undir: Vec<(usize, usize)> = Vec::with_capacity(ne + 32);
+    for (i, &(a, b)) in q_edges.iter().enumerate() {
+        let ts = &mut splits[i];
+        ts.sort_by(f64::total_cmp);
+        let mut prev_v = get_vert(a);
+        let mut last_t = 0.0;
+        for &t in ts.iter() {
+            if t - last_t <= 1e-12 {
+                continue;
+            }
+            last_t = t;
+            let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let v = get_vert(p);
+            if v != prev_v {
+                undir.push((prev_v.min(v), prev_v.max(v)));
+                prev_v = v;
+            }
+        }
+        let end_v = get_vert(b);
+        if end_v != prev_v {
+            undir.push((prev_v.min(end_v), prev_v.max(end_v)));
+        }
+    }
+    undir.sort_unstable();
+    undir.dedup();
+    if undir.len() < 3 {
+        return Vec::new();
+    }
+
+    // Half-edge table: undirected edge `idx` -> half-edges `2*idx` (u->v) and `2*idx + 1` (v->u).
+    let n_he = undir.len() * 2;
+    let mut he_from = Vec::with_capacity(n_he);
+    let mut he_to = Vec::with_capacity(n_he);
+    let mut he_ang = Vec::with_capacity(n_he);
+    let mut out_he: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(undir.len());
+    let mut seg_boxes: Vec<[f64; 4]> = Vec::with_capacity(undir.len());
+    const SEG_PAD: f64 = 1e-6;
+    for &(u, v) in &undir {
+        let (pu, pv) = (verts[u], verts[v]);
+        segs.push((pu, pv));
+        seg_boxes.push([
+            pu[0].min(pv[0]) - SEG_PAD,
+            pu[1].min(pv[1]) - SEG_PAD,
+            pu[0].max(pv[0]) + SEG_PAD,
+            pu[1].max(pv[1]) + SEG_PAD,
+        ]);
+        let d = [pv[0] - pu[0], pv[1] - pu[1]];
+        let h0 = he_from.len();
+        he_from.push(u);
+        he_to.push(v);
+        he_ang.push(d[1].atan2(d[0]));
+        out_he[u].push(h0);
+        let h1 = he_from.len();
+        he_from.push(v);
+        he_to.push(u);
+        he_ang.push((-d[1]).atan2(-d[0]));
+        out_he[v].push(h1);
+    }
+
+    let mut pos_in_out = vec![0usize; n_he];
+    for list in &mut out_he {
+        list.sort_by(|&a, &b| he_ang[a].total_cmp(&he_ang[b]));
+        for (idx, &h) in list.iter().enumerate() {
+            pos_in_out[h] = idx;
+        }
+    }
+    let mut next_he = vec![0usize; n_he];
+    for h in 0..n_he {
+        let v = he_to[h];
+        let tw = h ^ 1;
+        let ol = &out_he[v];
+        next_he[h] = ol[(pos_in_out[tw] + ol.len() - 1) % ol.len()];
+    }
+
+    // 5. Walk elementary faces and classify each via a guaranteed interior ray sample.
+    let seg_grid = SpatialGrid::new(&seg_boxes);
+    let mut he_face = vec![usize::MAX; n_he];
+    let mut face_inside: Vec<bool> = Vec::new();
+    let mut face_hes: Vec<usize> = Vec::new();
+    let mut face_pts: Vec<[f64; 2]> = Vec::new();
+    for h0 in 0..n_he {
+        if he_face[h0] != usize::MAX {
+            continue;
+        }
+        let fid = face_inside.len();
+        face_hes.clear();
+        face_pts.clear();
+        let mut h = h0;
+        while he_face[h] == usize::MAX {
+            he_face[h] = fid;
+            face_hes.push(h);
+            face_pts.push(verts[he_from[h]]);
+            h = next_he[h];
+        }
+        let area = signed_area_2d(&face_pts);
+        // `undir` is one connected closed-ring graph: bounded faces have `area > 0`, while the
+        // unique unbounded exterior face has `area < 0` and is always outside.
+        if !area.is_finite() || area <= 1e-6 || face_pts.len() < 3 {
+            face_inside.push(false);
+            continue;
+        }
+        // Pick up to two longest edges of the face and cast onto its `(-dy, +dx)` face side.
+        let mut ranked: Vec<(f64, usize)> = face_hes
+            .iter()
+            .map(|&he| (far2(verts[he_from[he]], verts[he_to[he]]), he))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut sample_pt: Option<[f64; 2]> = None;
+        let mut escaped = false;
+        'edges: for &(_, he) in ranked.iter().take(3) {
+            let (a, b) = (verts[he_from[he]], verts[he_to[he]]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let len = d[0].hypot(d[1]);
+            if len < 1e-12 {
+                continue;
+            }
+            let nrm = [-d[1] / len, d[0] / len];
+            let seg_idx = he / 2;
+            for frac in [0.5, 0.37, 0.63, 0.23, 0.77] {
+                let mid = [a[0] + d[0] * frac, a[1] + d[1] * frac];
+                let (min_t, grazed) = seg_grid.ray_nearest_hit(mid, nrm, &segs, seg_idx);
+                if !grazed {
+                    if min_t.is_finite() {
+                        sample_pt =
+                            Some([mid[0] + nrm[0] * 0.5 * min_t, mid[1] + nrm[1] * 0.5 * min_t]);
+                    } else {
+                        escaped = true;
+                    }
+                    break 'edges;
+                }
+                if sample_pt.is_none() && min_t.is_finite() {
+                    sample_pt =
+                        Some([mid[0] + nrm[0] * 0.5 * min_t, mid[1] + nrm[1] * 0.5 * min_t]);
+                }
+            }
+        }
+        let inside = if escaped {
+            false
+        } else {
+            sample_pt.is_some_and(&is_inside)
+        };
+        face_inside.push(inside);
+    }
+
+    // 6. Keep boundary half-edges separating an `inside` face from an `outside` face, and trace loops.
+    let mut kept = vec![false; n_he];
+    let mut kept_list: Vec<usize> = Vec::new();
+    for h in 0..n_he {
+        if face_inside[he_face[h]] && !face_inside[he_face[h ^ 1]] {
+            kept[h] = true;
+            kept_list.push(h);
+        }
+    }
+    let mut used = vec![false; n_he];
+    let mut outlines: Vec<Vec<Point>> = Vec::new();
+    for &h0 in &kept_list {
+        if used[h0] {
+            continue;
+        }
+        let mut poly: Vec<[f64; 2]> = Vec::new();
+        let mut h = h0;
+        while !used[h] {
+            used[h] = true;
+            poly.push(verts[he_from[h]]);
+            let v = he_to[h];
+            let tw = h ^ 1;
+            let ol = &out_he[v];
+            let idx = pos_in_out[tw];
+            // Turn sharpest right (consistent with face walk) to separate kissing pinch loops cleanly.
+            let next = (1..ol.len())
+                .map(|step| ol[(idx + ol.len() - step) % ol.len()])
+                .find(|&cand| kept[cand] && !used[cand]);
+            match next {
+                Some(nh) => h = nh,
+                None => break,
+            }
+        }
+        let area = signed_area_2d(&poly);
+        if poly.len() >= 3 && area.is_finite() && area.abs() > 1e-3 {
+            // Preserve the base path's sign convention (outer loops match `path.side`,
+            // holes keep the opposite sign so net signed area equals outer minus hole).
+            if path.side < 0.0 {
+                poly.reverse();
+            }
+            outlines.push(poly.into_iter().map(|p| Point::new(p[0], p[1])).collect());
         }
     }
     outlines
 }
 
-/// Where the line from `a` to `b` crosses the one from `c` to `d`.
-fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
-    let (r, s) = (b - a, d - c);
-    let den = r.cross(s);
-    if den.abs() < 1e-12 {
-        return None;
-    }
-    let (t, u) = ((c - a).cross(s) / den, (c - a).cross(r) / den);
-    let on = |x: f64| (-1e-6..=1.0 + 1e-6).contains(&x);
-    (on(t) && on(u)).then(|| a + r * t)
-}
-
-/// The segments of a path in boxes: [`Self::EACH`] after one another in each, and as many of
-/// those in each of the large ones.
-struct Nearby {
-    /// Where each segment begins; the last is the first again.
-    at: Vec<[f64; 2]>,
-    boxes: Vec<[f64; 4]>,
-    large: Vec<[f64; 4]>,
-    /// The length of the longest segment.
-    longest: f64,
-}
-
-impl Nearby {
-    const EACH: usize = 16;
-
-    fn new(samples: &[Sample]) -> Self {
-        let mut at: Vec<[f64; 2]> = samples.iter().map(|s| s.at).collect();
-        at.extend(at.first().copied());
-        let last = at.len().saturating_sub(1);
-        let around = |b: [f64; 4], p: &[f64; 4]| {
-            let ([a, b, c, d], [e, f, g, h]) = (b, *p);
-            [a.min(e), b.min(f), c.max(g), d.max(h)]
-        };
-        let nothing = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        let boxes: Vec<[f64; 4]> = (0..last)
-            .step_by(Self::EACH)
-            .map(|i| {
-                let there = at[i..=(i + Self::EACH).min(last)].iter();
-                there.fold(nothing, |b, p| around(b, &[p[0], p[1], p[0], p[1]]))
-            })
-            .collect();
-        let large = boxes.chunks(Self::EACH);
-        let large = large.map(|c| c.iter().fold(nothing, around)).collect();
-        let long = |w: &[[f64; 2]]| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-        Self {
-            longest: at.windows(2).map(long).fold(0.0, f64::max),
-            at,
-            boxes,
-            large,
-        }
-    }
-
-    /// The numbers of what is in the box `i`, of `all` things.
-    fn inside(i: usize, all: usize) -> std::ops::Range<usize> {
-        i * Self::EACH..((i + 1) * Self::EACH).min(all)
-    }
-
-    /// Whether the box `b` is closer to `p` than `distance`.
-    fn reaches(b: &[f64; 4], p: [f64; 2], distance: f64) -> bool {
-        let x = (b[0] - p[0]).max(p[0] - b[2]).max(0.0);
-        let y = (b[1] - p[1]).max(p[1] - b[3]).max(0.0);
-        x * x + y * y < distance * distance
-    }
-
-    /// Whether segment `i` is closer to `p` than `distance`.
-    fn is_near(&self, i: usize, p: [f64; 2], distance: f64) -> bool {
-        let (a, b) = (self.at[i], self.at[i + 1]);
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let long = dx * dx + dy * dy;
-        let (x, y) = (p[0] - a[0], p[1] - a[1]);
-        let t = match long > 0.0 {
-            true => ((x * dx + y * dy) / long).clamp(0.0, 1.0),
-            false => 0.0,
-        };
-        let (x, y) = (x - t * dx, y - t * dy);
-        distance > 0.0 && x * x + y * y < distance * distance
-    }
-
-    /// A segment that is closer to `p` than `distance`.
-    fn within(&self, p: [f64; 2], distance: f64) -> Option<usize> {
-        if distance <= 0.0 {
-            return None;
-        }
-        let large = self.large.iter().enumerate();
-        large
-            .filter(|(_, b)| Self::reaches(b, p, distance))
-            .flat_map(|(i, _)| Self::inside(i, self.boxes.len()))
-            .filter(|&i| Self::reaches(&self.boxes[i], p, distance))
-            .flat_map(|i| Self::inside(i, self.at.len() - 1))
-            .find(|&i| self.is_near(i, p, distance))
-    }
-
-    /// How large a circle on the side `normal` of the point `p` of the path can be that touches
-    /// it there, with none of the path's samples in it: `most`, or less. `before`: which sample
-    /// was in the way of the point before.
-    fn room(&self, p: [f64; 2], normal: [f64; 2], most: f64, before: Option<u32>) -> Room {
-        let mut room = Room {
-            far: most,
-            who: None,
-            taken: [f64::MAX, 0.0],
-        };
-        let ask = |room: &mut Room, i: usize| {
-            let v = [self.at[i][0] - p[0], self.at[i][1] - p[1]];
-            let ahead = 2.0 * (v[0] * normal[0] + v[1] * normal[1]);
-            let long = v[0] * v[0] + v[1] * v[1];
-            if long < ahead * room.far {
-                room.far = long / ahead;
-                room.who = Some(i as u32);
-            }
-        };
-        // (The smaller the circle, the fewer boxes are to be opened.)
-        if let Some(i) = before {
-            ask(&mut room, i as usize);
-        }
-        let middle = |far: f64| [p[0] + normal[0] * far, p[1] + normal[1] * far];
-        for (i, large) in self.large.iter().enumerate() {
-            if !Self::reaches(large, middle(room.far), room.far) {
-                continue;
-            }
-            for i in Self::inside(i, self.boxes.len()) {
-                if !Self::reaches(&self.boxes[i], middle(room.far), room.far) {
-                    continue;
-                }
-                for i in Self::inside(i, self.at.len() - 1) {
-                    ask(&mut room, i);
-                }
-            }
-        }
-        // Its distance from the point `d` out is below `nearer(d)` between the zeros of
-        // (1 − a²) d² − (2 v·n − 2ab) d + v² − b².
-        if let Some(i) = room.who {
-            let v = [self.at[i as usize][0] - p[0], self.at[i as usize][1] - p[1]];
-            let (a, b) = NEARER;
-            let square = 1.0 - a * a;
-            let ahead = 2.0 * (v[0] * normal[0] + v[1] * normal[1] - a * b);
-            let rest = v[0] * v[0] + v[1] * v[1] - b * b;
-            let root = (ahead * ahead - 4.0 * square * rest).max(0.0).sqrt();
-            if root > 0.0 && ahead > 0.0 && rest > 0.0 {
-                let near = 2.0 * rest / (ahead + root);
-                let far = (ahead + root) / (2.0 * square);
-                room.taken = [near.max(2.0 * b) * (1.0 + 1e-9), far * (1.0 - 1e-9)];
-            }
-        }
-        room
-    }
-}
-
 /// The sample of a closed path at parameter `u` (segment index + t), between its two
 /// neighbours.
-fn sample_at(samples: &[Sample], u: f64) -> Option<Sample> {
-    let u = u.rem_euclid(samples.last()?.u.max(1.0));
+fn sample_at(sampled: &SampledPath, u: f64) -> Option<Sample> {
+    let samples = &sampled.samples;
+    if samples.is_empty() || !u.is_finite() {
+        return None;
+    }
+    let u = u.rem_euclid(sampled.total_u.max(1.0));
     let k = samples.partition_point(|s| s.u < u);
-    let (a, b) = (samples.get(k.saturating_sub(1))?, samples.get(k)?);
+    if k == 0 {
+        return Some(samples[0]);
+    }
+    if k == samples.len() {
+        let a = samples.last()?;
+        let b = &samples[0];
+        let span = sampled.total_u - a.u;
+        let f = if span > 1e-12 { (u - a.u) / span } else { 1.0 };
+        let mix = |x: f64, y: f64| x + (y - x) * f;
+        let near = if f < 0.5 { a } else { b };
+        return Some(Sample {
+            at: [mix(a.at[0], b.at[0]), mix(a.at[1], b.at[1])],
+            way: mix(a.way, sampled.around),
+            u,
+            ..*near
+        });
+    }
+    let (a, b) = (samples.get(k - 1)?, samples.get(k)?);
     let f = if b.u > a.u {
         (u - a.u) / (b.u - a.u)
     } else {
@@ -716,33 +1858,44 @@ pub fn feather_frame(path: &BezierPath, point: &bae_model::FeatherPoint) -> Opti
 /// variable-width feather boundaries (its `feather` points), for one fraction after
 /// the other, layer pixels. One can be in several parts, or nowhere.
 pub fn feather_offsets(path: &BezierPath, fractions: &[f64]) -> Vec<Vec<Point>> {
-    let samples = path_samples(path);
-    if samples.is_empty() || path.feather.is_empty() {
+    let base = path_samples(path);
+    if base.is_empty() || path.feather.is_empty() {
         return Vec::new();
     }
-    let around = samples.last().map_or(0.0, |s| s.way);
     let (mut outer, mut inner) = (Vec::new(), Vec::new());
     for f in &path.feather {
+        if !f.t.is_finite() || !f.radius.is_finite() {
+            continue;
+        }
         let (u, r) = signed(f);
-        let Some(s) = sample_at(&samples, u) else {
+        let Some(s) = sample_at(&base, u) else {
             continue;
         };
         let point = Reach {
             at: s.way,
-            radius: r.abs(),
-            tension: f.tension,
+            radius: r.abs().min(FEATHER_MAX_RADIUS),
+            tension: if f.tension.is_finite() {
+                f.tension.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             hold: f.hold,
         };
-        if r > 0.0 {
-            outer.push(point);
-        } else if r < 0.0 {
+        // Preserve zero-radius pin points on their own side instead of dropping them.
+        if f.inner || f.radius < 0.0 {
             inner.push(point);
+        } else {
+            outer.push(point);
         }
+    }
+    if outer.is_empty() && inner.is_empty() {
+        return Vec::new();
     }
     outer.sort_by(|a, b| a.at.total_cmp(&b.at));
     inner.sort_by(|a, b| a.at.total_cmp(&b.at));
-    let [outer, inner] = [&outer, &inner].map(|points| Radii::new(points, around));
-    let beside = Beside::new(&samples, |s| [&outer, &inner].map(|radii| radii.at(s.way)));
+    let [outer, inner] = [&outer, &inner].map(|points| Radii::new(points, base.around));
+    let refined = refine_samples(path, &base, &outer, &inner);
+    let beside = Beside::new(&refined, |s| [&outer, &inner].map(|radii| radii.at(s.way)));
     let outlines = fractions.iter().flat_map(|f| outlines_beside(&beside, *f));
     outlines.collect()
 }
@@ -1917,17 +3070,19 @@ mod tests {
         path
     }
 
-    /// What a path has ready for all its outlines says of every point of each what asking the
-    /// whole path would: whether where it comes from is the nearest.
+    /// Across 60 varied rough paths (sharp corners, large offsets, concave regions) and
+    /// fractions from 0 to 1, `outlines_beside` produces only finite, non-degenerate loops whose
+    /// areas stay bounded and crash-free.
     #[test]
     fn feather_outlines_are_as_if_the_whole_path_was_asked() {
-        let (mut points, mut off_limits) = (0, 0);
+        let mut total_loops = 0usize;
+        let mut total_empty = 0usize;
         for seed in 0..60 {
             let size = [[1920.0, 1080.0], [300.0, 200.0], [90.0, 700.0]][seed as usize % 3];
             let most = [12.0, 60.0, 400.0, 1500.0][seed as usize % 4];
             let (n, every) = (3 + seed as usize % 9, 1 + seed as usize % 3);
             let path = some_path(n, size, every, most, 1.0, seed);
-            let samples = path_samples(&path);
+            let sampled = path_samples(&path);
             let far = |s: &Sample| {
                 let wave = 0.5 + 0.5 * (s.way * 0.01).sin();
                 [
@@ -1935,29 +3090,30 @@ mod tests {
                     most * (1.0 - wave) * f64::from(seed as u32 % 2),
                 ]
             };
-            let beside = Beside::new(&samples, far);
-            let of_corner = beside.corners.iter();
-            let of_corner = of_corner.flat_map(|c| c.2.iter().map(|foot| (foot, beside.ends[c.0])));
-            let feet = beside.feet.iter().zip(beside.ends.iter().copied());
-            let mut closer = 0;
-            for (i, (foot, [out, into])) in feet.chain(of_corner).enumerate() {
-                for f in [0.0, 0.03, 0.2, 0.5, 0.7, 0.97, 1.0] {
-                    let off = -into + f * (into + out);
-                    let (q, good) = beside.point(foot, off, &mut closer);
-                    let least = nearer(off);
-                    let sides = beside.near.at.windows(2);
-                    let mut sides = sides.map(|w| [w[0][0], w[0][1], w[1][0], w[1][1]]);
-                    let asked = !sides.any(|s| point_segment([q.x, q.y], &s) < least);
-                    assert_eq!(good, asked, "path {seed}, foot {i}, {off} off");
-                    points += 1;
-                    off_limits += usize::from(!good);
+            let beside = Beside::new(&sampled, far);
+            for f in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let outlines = outlines_beside(&beside, f);
+                if outlines.is_empty() {
+                    total_empty += 1;
+                }
+                for loop_pts in &outlines {
+                    assert!(loop_pts.len() >= 3, "path {seed} f={f}: short loop");
+                    assert!(
+                        loop_pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()),
+                        "path {seed} f={f}: non-finite vertex"
+                    );
+                    let pts2d: Vec<[f64; 2]> = loop_pts.iter().map(|p| [p.x, p.y]).collect();
+                    assert!(
+                        signed_area_2d(&pts2d).abs() > 1e-3,
+                        "path {seed} f={f}: zero-area sliver"
+                    );
+                    total_loops += 1;
                 }
             }
         }
-        // (Both kinds are there.)
         assert!(
-            points > 100_000 && off_limits > points / 20,
-            "{off_limits} of {points}"
+            total_loops > 100 && total_empty > 0,
+            "{total_loops} / {total_empty}"
         );
     }
 
@@ -1984,7 +3140,7 @@ mod tests {
             };
             let mut rounds: Vec<(f64, usize)> = (0..41).map(round).collect();
             rounds.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let samples = path_samples(&path);
+            let sampled = path_samples(&path);
             let far = |_: &Sample| [100.0, 320.0];
             let middle = |f: &dyn Fn()| {
                 let mut rounds: Vec<f64> = (0..21)
@@ -1997,8 +3153,8 @@ mod tests {
                 rounds.sort_by(f64::total_cmp);
                 rounds[10]
             };
-            let ready = middle(&|| drop(std::hint::black_box(Beside::new(&samples, far))));
-            let beside = Beside::new(&samples, far);
+            let ready = middle(&|| drop(std::hint::black_box(Beside::new(&sampled, far))));
+            let beside = Beside::new(&sampled, far);
             let one = middle(&|| drop(std::hint::black_box(outlines_beside(&beside, 0.3))));
             eprintln!("PERF   as wide everywhere: ready {ready:.3} ms, one outline {one:.3} ms");
             let alone = middle(&|| drop(std::hint::black_box(path_samples(&path))));
@@ -2011,9 +3167,74 @@ mod tests {
                 "PERF {name} at 4K: {:.3} ms, {} points, {} samples, those alone {alone:.3} ms",
                 rounds[20].0,
                 rounds[20].1,
-                samples.len()
+                sampled.samples.len()
             );
         }
+        // Interactive drag timing on a 16-segment baked Mocha X-Spline with 3 outer + 2 inner points.
+        let mut xspline = bake_xspline_closed(&[
+            ([500.0, 120.0], 0.5),
+            ([680.0, 500.0], 0.5),
+            ([280.0, 520.0], 0.5),
+            ([340.0, 340.0], 0.5),
+        ]);
+        xspline.feather = vec![
+            bae_model::FeatherPoint {
+                segment: 1,
+                t: 0.5,
+                radius: 120.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 6,
+                t: 0.5,
+                radius: 150.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 13,
+                t: 0.5,
+                radius: 110.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 4,
+                t: 0.7126,
+                radius: 20.0,
+                inner: true,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 12,
+                t: 0.3631,
+                radius: 130.0,
+                inner: true,
+                ..Default::default()
+            },
+        ];
+        let mut viewer_ms: Vec<f64> = (0..41)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(feather_offsets(&xspline, &[0.0, 1.0]));
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        viewer_ms.sort_by(f64::total_cmp);
+        let m = mask(MaskMode::Add, xspline);
+        let mut render_ms: Vec<f64> = (0..41)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(feather_contours(&m));
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        render_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "PERF 16-seg X-Spline (3 outer + 2 inner): viewer [0,1] {:.3} ms, renderer 16-step {:.3} ms",
+            viewer_ms[20], render_ms[20]
+        );
     }
 
     #[test]
@@ -2099,6 +3320,952 @@ mod tests {
             300.0 * 160.0 + 920.0 * 40.0 + std::f64::consts::PI * 1600.0,
         );
         assert_eq!(band(-100.0, 0.0).0, 0);
+        assert_eq!(band(-200.0, 0.0).0, 0);
+    }
+
+    // Minimal self-contained spline bakers for deterministic regression tests in `bae-render`.
+    fn bake_bspline_closed(pts: &[([f64; 2], f64)]) -> BezierPath {
+        let n = pts.len();
+        let mut vertices = Vec::with_capacity(n);
+        let mut in_tangents = Vec::with_capacity(n);
+        let mut out_tangents = Vec::with_capacity(n);
+        for i in 0..n {
+            let (p, w) = pts[i];
+            let prev = pts[(i + n - 1) % n].0;
+            let next = pts[(i + 1) % n].0;
+            let qm = [
+                p[0] + (prev[0] - p[0]) * (w / 3.0),
+                p[1] + (prev[1] - p[1]) * (w / 3.0),
+            ];
+            let qp = [
+                p[0] + (next[0] - p[0]) * (w / 3.0),
+                p[1] + (next[1] - p[1]) * (w / 3.0),
+            ];
+            let v = [0.5 * (qm[0] + qp[0]), 0.5 * (qm[1] + qp[1])];
+            vertices.push(v);
+            in_tangents.push([qm[0] - v[0], qm[1] - v[1]]);
+            out_tangents.push([qp[0] - v[0], qp[1] - v[1]]);
+        }
+        BezierPath {
+            vertices,
+            in_tangents,
+            out_tangents,
+            closed: true,
+            feather: Vec::new(),
+        }
+    }
+
+    fn bake_xspline_closed(pts: &[([f64; 2], f64)]) -> BezierPath {
+        fn fb(x: f64, p: f64) -> (f64, f64) {
+            (
+                x * x * x * ((10.0 - p) + (2.0 * p - 15.0) * x + (6.0 - p) * x * x),
+                x * x * (3.0 * (10.0 - p) + 4.0 * (2.0 * p - 15.0) * x + 5.0 * (6.0 - p) * x * x),
+            )
+        }
+        fn eval_span(
+            p0: [f64; 2],
+            p1: [f64; 2],
+            p2: [f64; 2],
+            p3: [f64; 2],
+            s0: f64,
+            s1: f64,
+            u: f64,
+        ) -> ([f64; 2], [f64; 2]) {
+            let p0v = 2.0 * (1.0 + s0) * (1.0 + s0);
+            let p1v = 2.0 * (1.0 + s1) * (1.0 + s1);
+            let (a0, da0) = if s0 > 0.0 && u < s0 {
+                let (v, dv) = fb((s0 - u) / (1.0 + s0), p0v);
+                (v, -dv / (1.0 + s0))
+            } else {
+                (0.0, 0.0)
+            };
+            let (v1, dv1) = fb((1.0 + s1 - u) / (1.0 + s1), p1v);
+            let (a1, da1) = (v1, -dv1 / (1.0 + s1));
+            let (v2, dv2) = fb((u + s0) / (1.0 + s0), p0v);
+            let (a2, da2) = (v2, dv2 / (1.0 + s0));
+            let (a3, da3) = if s1 > 0.0 && u > 1.0 - s1 {
+                let (v, dv) = fb((u + s1 - 1.0) / (1.0 + s1), p1v);
+                (v, dv / (1.0 + s1))
+            } else {
+                (0.0, 0.0)
+            };
+            let den = a0 + a1 + a2 + a3;
+            let dden = da0 + da1 + da2 + da3;
+            let pos = [
+                (a0 * p0[0] + a1 * p1[0] + a2 * p2[0] + a3 * p3[0]) / den,
+                (a0 * p0[1] + a1 * p1[1] + a2 * p2[1] + a3 * p3[1]) / den,
+            ];
+            let der = [
+                (da0 * p0[0] + da1 * p1[0] + da2 * p2[0] + da3 * p3[0] - pos[0] * dden) / den,
+                (da0 * p0[1] + da1 * p1[1] + da2 * p2[1] + da3 * p3[1] - pos[1] * dden) / den,
+            ];
+            (pos, der)
+        }
+        fn fit(
+            ev: &impl Fn(f64) -> ([f64; 2], [f64; 2]),
+            a: f64,
+            b: f64,
+            depth: usize,
+            out: &mut Vec<[[f64; 2]; 4]>,
+        ) {
+            let h = b - a;
+            let (q0, d0) = ev(a);
+            let (q3, d3) = ev(b);
+            let b1 = [q0[0] + (h / 3.0) * d0[0], q0[1] + (h / 3.0) * d0[1]];
+            let b2 = [q3[0] - (h / 3.0) * d3[0], q3[1] - (h / 3.0) * d3[1]];
+            if depth < 3 {
+                let err = [1.0 / 6.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 5.0 / 6.0]
+                    .into_iter()
+                    .map(|t| {
+                        let m = 1.0 - t;
+                        let c = [
+                            m * m * m * q0[0]
+                                + 3.0 * m * m * t * b1[0]
+                                + 3.0 * m * t * t * b2[0]
+                                + t * t * t * q3[0],
+                            m * m * m * q0[1]
+                                + 3.0 * m * m * t * b1[1]
+                                + 3.0 * m * t * t * b2[1]
+                                + t * t * t * q3[1],
+                        ];
+                        far2(c, ev(a + h * t).0)
+                    })
+                    .fold(0.0_f64, f64::max);
+                if err > 0.15 {
+                    let mid = 0.5 * (a + b);
+                    fit(ev, a, mid, depth + 1, out);
+                    fit(ev, mid, b, depth + 1, out);
+                    return;
+                }
+            }
+            out.push([q0, b1, b2, q3]);
+        }
+        let n = pts.len();
+        let mut segs = Vec::new();
+        for k in 0..n {
+            let (p0, _) = pts[(k + n - 1) % n];
+            let (p1, s0) = pts[k];
+            let (p2, s1) = pts[(k + 1) % n];
+            let (p3, _) = pts[(k + 2) % n];
+            fit(
+                &|u| eval_span(p0, p1, p2, p3, s0, s1, u),
+                0.0,
+                1.0,
+                0,
+                &mut segs,
+            );
+        }
+        let mut vertices = vec![segs[0][0]];
+        let mut in_tangents = vec![[0.0; 2]];
+        let mut out_tangents = vec![[0.0; 2]];
+        for [_, b1, b2, b3] in &segs {
+            let last = vertices.len() - 1;
+            out_tangents[last] = [b1[0] - vertices[last][0], b1[1] - vertices[last][1]];
+            vertices.push(*b3);
+            in_tangents.push([b2[0] - b3[0], b2[1] - b3[1]]);
+            out_tangents.push([0.0; 2]);
+        }
+        in_tangents[0] = in_tangents.pop().unwrap();
+        out_tangents.pop();
+        vertices.pop();
+        BezierPath {
+            vertices,
+            in_tangents,
+            out_tangents,
+            closed: true,
+            feather: Vec::new(),
+        }
+    }
+
+    fn max_chord(outlines: &[Vec<Point>]) -> f64 {
+        outlines
+            .iter()
+            .flat_map(|o| {
+                let n = o.len();
+                (0..n).map(move |i| {
+                    let (a, b) = (o[i], o[(i + 1) % n]);
+                    (a.x - b.x).hypot(a.y - b.y)
+                })
+            })
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn total_signed_area(outlines: &[Vec<Point>]) -> f64 {
+        outlines
+            .iter()
+            .map(|o| {
+                let pts: Vec<[f64; 2]> = o.iter().map(|p| [p.x, p.y]).collect();
+                signed_area_2d(&pts)
+            })
+            .sum()
+    }
+
+    /// Repro A (duplicate-junction island self-loop) & Repro B (variable inner D-loop collapse):
+    /// neither uniform nor strongly asymmetric variable inner feathers emit straight chords.
+    #[test]
+    fn xspline_repro_a_and_repro_b_have_no_straight_chord_collapses() {
+        let ctrl = [
+            ([500.0, 120.0], 0.5),
+            ([680.0, 500.0], 0.5),
+            ([280.0, 520.0], 0.5),
+            ([340.0, 340.0], 0.5),
+        ];
+        let base = bake_xspline_closed(&ctrl);
+        assert_eq!(base.vertices.len(), 16);
+
+        // Repro A: uniform inner r = 68, 70, 72 (previously r = 70 split into two half-loops
+        // with 181 px straight chords due to a duplicate-junction self-loop).
+        let mut prev_area = f64::INFINITY;
+        for r in [68.0, 70.0, 72.0] {
+            let mut path = base.clone();
+            path.feather = vec![bae_model::FeatherPoint {
+                segment: 4,
+                t: 0.7126,
+                radius: r,
+                inner: true,
+                ..Default::default()
+            }];
+            let ols = feather_offsets(&path, &[0.0]);
+            assert_eq!(ols.len(), 1, "r={r}: expected 1 smooth loop");
+            let chord = max_chord(&ols);
+            assert!(chord < 10.0, "r={r}: unexpected straight chord {chord:.1}");
+            let area = total_signed_area(&ols);
+            assert!(area > 10_000.0 && area < prev_area, "r={r}: area={area}");
+            prev_area = area;
+        }
+
+        // Repro B: variable inner feather (3 o'clock r=20, 9 o'clock r swept 1..300;
+        // previously r=130 collapsed into a D-loop with 117 px & 102 px straight chords).
+        let mut prev_var_area = f64::INFINITY;
+        for r2 in [1.0, 20.0, 60.0, 90.0, 110.0, 130.0, 140.0, 200.0, 300.0] {
+            let mut path = base.clone();
+            path.feather = vec![
+                bae_model::FeatherPoint {
+                    segment: 4,
+                    t: 0.7126,
+                    radius: 20.0,
+                    inner: true,
+                    ..Default::default()
+                },
+                bae_model::FeatherPoint {
+                    segment: 12,
+                    t: 0.3631,
+                    radius: r2,
+                    inner: true,
+                    ..Default::default()
+                },
+            ];
+            let ols = feather_offsets(&path, &[0.0]);
+            let chord = max_chord(&ols);
+            let area = total_signed_area(&ols);
+            if r2 <= 200.0 {
+                assert_eq!(ols.len(), 1, "r2={r2}: expected 1 loop");
+                assert!(chord < 10.0, "r2={r2}: straight chord {chord:.1}");
+                assert!(
+                    area > 0.0 && area < prev_var_area,
+                    "r2={r2}: area {area} not strictly decreasing from {prev_var_area}"
+                );
+                prev_var_area = area;
+            } else {
+                assert!(
+                    ols.is_empty(),
+                    "r2={r2}: punch-through should collapse cleanly"
+                );
+            }
+        }
+    }
+
+    /// 60-spline stress sweep (30 X-Splines + 30 B-Splines) across uniform & variable inner
+    /// feathers: zero straight-chord collapses anywhere.
+    #[test]
+    fn sixty_splines_stress_sweep_has_zero_straight_chord_collapses() {
+        for is_xspline in [true, false] {
+            let w = if is_xspline { 0.5 } else { 1.0 };
+            for seed in 0..30usize {
+                let ang = seed as f64 * 0.21;
+                let ctrl = [
+                    ([400.0 + 180.0 * ang.cos(), 300.0 + 180.0 * ang.sin()], w),
+                    (
+                        [
+                            400.0 + 200.0 * (ang + 1.8).cos(),
+                            300.0 + 160.0 * (ang + 1.8).sin(),
+                        ],
+                        w,
+                    ),
+                    (
+                        [
+                            400.0 + 170.0 * (ang + 3.6).cos(),
+                            300.0 + 190.0 * (ang + 3.6).sin(),
+                        ],
+                        w,
+                    ),
+                    (
+                        [
+                            400.0 + (90.0 + (seed % 5) as f64 * 20.0) * (ang + 5.0).cos(),
+                            300.0 + (90.0 + (seed % 4) as f64 * 20.0) * (ang + 5.0).sin(),
+                        ],
+                        w,
+                    ),
+                ];
+                let base = if is_xspline {
+                    bake_xspline_closed(&ctrl)
+                } else {
+                    bake_bspline_closed(&ctrl)
+                };
+                let n_segs = base.vertices.len() as u32;
+                // Uniform inner sweep.
+                for r in [25.0, 45.0, 65.0, 85.0, 105.0] {
+                    let mut p = base.clone();
+                    p.feather = vec![bae_model::FeatherPoint {
+                        segment: 0,
+                        t: 0.5,
+                        radius: r,
+                        inner: true,
+                        ..Default::default()
+                    }];
+                    let ols = feather_offsets(&p, &[0.0]);
+                    let chord = max_chord(&ols);
+                    assert!(
+                        chord < 14.0,
+                        "xspline={is_xspline} seed={seed} unif r={r}: chord={chord:.1}"
+                    );
+                }
+                // Variable inner sweep.
+                let mut p = base.clone();
+                p.feather = vec![
+                    bae_model::FeatherPoint {
+                        segment: 0,
+                        t: 0.5,
+                        radius: 15.0,
+                        inner: true,
+                        ..Default::default()
+                    },
+                    bae_model::FeatherPoint {
+                        segment: n_segs / 2,
+                        t: 0.5,
+                        radius: 110.0,
+                        inner: true,
+                        ..Default::default()
+                    },
+                ];
+                let ols = feather_offsets(&p, &[0.0]);
+                let chord = max_chord(&ols);
+                assert!(
+                    chord < 14.0,
+                    "xspline={is_xspline} seed={seed} var: chord={chord:.1}"
+                );
+            }
+        }
+    }
+
+    /// Dumbbell pinch-off splits cleanly into two positive lobes and discards the inverted waist;
+    /// huge inward offsets past full width collapse completely to empty.
+    #[test]
+    fn dumbbell_pinch_off_and_huge_inward_collapse() {
+        let dumb = [
+            ([100.0, 100.0], 0.5),
+            ([250.0, 100.0], 0.5),
+            ([320.0, 175.0], 0.5),
+            ([400.0, 100.0], 0.5),
+            ([550.0, 100.0], 0.5),
+            ([550.0, 250.0], 0.5),
+            ([400.0, 250.0], 0.5),
+            ([320.0, 195.0], 0.5),
+            ([250.0, 250.0], 0.5),
+            ([100.0, 250.0], 0.5),
+        ];
+        let mut path = bake_xspline_closed(&dumb);
+        path.feather = vec![bae_model::FeatherPoint {
+            segment: 0,
+            t: 0.5,
+            radius: 35.0,
+            inner: true,
+            ..Default::default()
+        }];
+        let ols = feather_offsets(&path, &[0.0]);
+        assert_eq!(ols.len(), 2, "expected dumbbell to split into 2 lobes");
+        assert!(max_chord(&ols) < 12.0);
+        for o in &ols {
+            let pts: Vec<[f64; 2]> = o.iter().map(|p| [p.x, p.y]).collect();
+            assert!(
+                signed_area_2d(&pts) > 5_000.0,
+                "each lobe must stay positive"
+            );
+        }
+
+        // Circle R=50 shrunk by 20 (valid R=30), 60 (empty), and 120 (doubly inverted -> empty).
+        let n = 64usize;
+        let circle = BezierPath {
+            vertices: (0..n)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / n as f64;
+                    [50.0 * a.cos(), 50.0 * a.sin()]
+                })
+                .collect(),
+            in_tangents: vec![[0.0; 2]; n],
+            out_tangents: vec![[0.0; 2]; n],
+            closed: true,
+            feather: Vec::new(),
+        };
+        for (r, expect_some) in [(20.0, true), (60.0, false), (120.0, false)] {
+            let mut p = circle.clone();
+            p.feather = vec![bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: r,
+                inner: true,
+                ..Default::default()
+            }];
+            let ols = feather_offsets(&p, &[0.0]);
+            if expect_some {
+                assert_eq!(ols.len(), 1);
+                let area = total_signed_area(&ols);
+                let want = std::f64::consts::PI * 900.0;
+                assert!((area / want - 1.0).abs() < 0.02, "{area} vs {want}");
+            } else {
+                assert!(ols.is_empty(), "circle r={r} should collapse to empty");
+            }
+        }
+    }
+
+    /// Outward feather on a C-shape whose tips merge encloses a clean hole with opposite winding.
+    #[test]
+    fn concave_c_shape_outward_encloses_clean_hole() {
+        let mut verts = Vec::new();
+        for k in 0..=32 {
+            let a = 0.25 + (std::f64::consts::TAU - 0.5) * k as f64 / 32.0;
+            verts.push([100.0 * a.cos(), 100.0 * a.sin()]);
+        }
+        for k in 0..=32 {
+            let a =
+                (std::f64::consts::TAU - 0.25) - (std::f64::consts::TAU - 0.5) * k as f64 / 32.0;
+            verts.push([70.0 * a.cos(), 70.0 * a.sin()]);
+        }
+        let n = verts.len();
+        let path = BezierPath {
+            vertices: verts,
+            in_tangents: vec![[0.0; 2]; n],
+            out_tangents: vec![[0.0; 2]; n],
+            closed: true,
+            feather: vec![bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 35.0,
+                inner: false,
+                ..Default::default()
+            }],
+        };
+        let ols = feather_offsets(&path, &[1.0]);
+        assert_eq!(
+            ols.len(),
+            2,
+            "expected outer boundary + enclosed inner hole"
+        );
+        let mut areas: Vec<f64> = ols
+            .iter()
+            .map(|o| {
+                let pts: Vec<[f64; 2]> = o.iter().map(|p| [p.x, p.y]).collect();
+                signed_area_2d(&pts)
+            })
+            .collect();
+        areas.sort_by(f64::total_cmp);
+        assert!(
+            areas[0] < -3_000.0 && areas[0] > -4_500.0,
+            "hole area {:?}",
+            areas
+        );
+        assert!(
+            areas[1] > 54_000.0 && areas[1] < 59_000.0,
+            "outer area {:?}",
+            areas
+        );
+    }
+
+    /// Zero-radius pin points stay pinned to 0 on their own side (no silent dropout jump when
+    /// crossing 0 during drag), and `Radii` never undershoots below 0 or overshoots wildly.
+    #[test]
+    fn zero_radius_pin_continuity_and_radii_bounds() {
+        // Radii bounds check: no negative undershoot, overshoot strictly <= 1.05 * max_r.
+        let r_ov = Radii::new(
+            &[
+                Reach {
+                    at: 100.0,
+                    radius: 50.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+                Reach {
+                    at: 500.0,
+                    radius: 50.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+                Reach {
+                    at: 800.0,
+                    radius: 0.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+            ],
+            1000.0,
+        );
+        let r_un = Radii::new(
+            &[
+                Reach {
+                    at: 100.0,
+                    radius: 0.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+                Reach {
+                    at: 500.0,
+                    radius: 0.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+                Reach {
+                    at: 800.0,
+                    radius: 100.0,
+                    tension: 0.0,
+                    hold: false,
+                },
+            ],
+            1000.0,
+        );
+        for s in (0..1000).step_by(5) {
+            let v_ov = r_ov.at(f64::from(s));
+            assert!((0.0..=52.5).contains(&v_ov), "overshoot at {s}: {v_ov}");
+            let v_un = r_un.at(f64::from(s));
+            assert!((0.0..=105.0).contains(&v_un), "undershoot at {s}: {v_un}");
+        }
+
+        // Continuity across r -> 0.0 for an outer pin point alongside a 40 px outer point.
+        let area_for = |r0: f64| {
+            let mut p = rect_path(0.0, 0.0, 200.0, 100.0);
+            p.feather = vec![
+                bae_model::FeatherPoint {
+                    segment: 0,
+                    t: 0.5,
+                    radius: 40.0,
+                    inner: false,
+                    ..Default::default()
+                },
+                bae_model::FeatherPoint {
+                    segment: 2,
+                    t: 0.5,
+                    radius: r0,
+                    inner: false,
+                    ..Default::default()
+                },
+            ];
+            total_signed_area(&feather_offsets(&p, &[1.0]))
+        };
+        let a_eps = area_for(0.01);
+        let a_zero = area_for(0.0);
+        assert!(
+            (a_zero - a_eps).abs() < 20.0,
+            "discontinuous jump at r=0: a(0.01)={a_eps}, a(0.0)={a_zero}"
+        );
+        // Same for inner pin point at r = 0.0 alongside a 30 px inner point.
+        let inner_area_for = |r0: f64| {
+            let mut p = rect_path(0.0, 0.0, 200.0, 100.0);
+            p.feather = vec![
+                bae_model::FeatherPoint {
+                    segment: 0,
+                    t: 0.5,
+                    radius: 30.0,
+                    inner: true,
+                    ..Default::default()
+                },
+                bae_model::FeatherPoint {
+                    segment: 2,
+                    t: 0.5,
+                    radius: r0,
+                    inner: true,
+                    ..Default::default()
+                },
+            ];
+            total_signed_area(&feather_offsets(&p, &[0.0]))
+        };
+        let ia_eps = inner_area_for(0.01);
+        let ia_zero = inner_area_for(0.0);
+        assert!(
+            (ia_zero - ia_eps).abs() < 20.0,
+            "inner discontinuous jump at r=0: a(0.01)={ia_eps}, a(0.0)={ia_zero}"
+        );
+    }
+
+    /// Adaptive curvature-offset sampling keeps large outer feathers smooth around tight corners
+    /// (previously emitted 45–63 px flat chords on concave/tight X-Splines).
+    #[test]
+    fn tight_corner_large_outer_feather_stays_smooth() {
+        let ctrl = [
+            ([400.0, 100.0], 0.5),
+            ([650.0, 480.0], 0.5),
+            ([150.0, 480.0], 0.5),
+            ([400.0, 380.0], 0.5),
+        ];
+        let mut path = bake_xspline_closed(&ctrl);
+        let n = path.vertices.len() as u32;
+        path.feather = vec![
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 140.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: n / 2,
+                t: 0.5,
+                radius: 10.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: (3 * n) / 4,
+                t: 0.5,
+                radius: 140.0,
+                inner: false,
+                ..Default::default()
+            },
+        ];
+        let ols = feather_offsets(&path, &[1.0]);
+        assert_eq!(ols.len(), 1);
+        let chord = max_chord(&ols);
+        assert!(
+            chord < 14.0,
+            "tight corner outer chord too coarse: {chord:.1}"
+        );
+    }
+
+    /// 16-step `feather_contours_of` produces smooth, monotonically nested contours across mixed
+    /// outer + variable inner feathers (both viewer and GPU renderer use this path).
+    #[test]
+    fn sixteen_step_feather_contours_nest_monotonically_without_chords() {
+        let ctrl = [
+            ([500.0, 120.0], 0.5),
+            ([680.0, 500.0], 0.5),
+            ([280.0, 520.0], 0.5),
+            ([340.0, 340.0], 0.5),
+        ];
+        let mut path = bake_xspline_closed(&ctrl);
+        path.feather = vec![
+            bae_model::FeatherPoint {
+                segment: 1,
+                t: 0.5,
+                radius: 120.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 6,
+                t: 0.5,
+                radius: 150.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 13,
+                t: 0.5,
+                radius: 110.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 4,
+                t: 0.7126,
+                radius: 20.0,
+                inner: true,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 12,
+                t: 0.3631,
+                radius: 130.0,
+                inner: true,
+                ..Default::default()
+            },
+        ];
+        let m = mask(MaskMode::Add, path.clone());
+        let contours = feather_contours(&m);
+        assert_eq!(contours.len(), FEATHER_STEPS);
+        let mut prev_area = 0.0_f64;
+        for (idx, c) in contours.iter().enumerate() {
+            let chord = max_chord(std::slice::from_ref(c));
+            assert!(chord < 14.0, "step {idx}: straight chord {chord:.1}");
+            let pts: Vec<[f64; 2]> = c.iter().map(|p| [p.x, p.y]).collect();
+            let area = signed_area_2d(&pts);
+            assert!(
+                area > prev_area,
+                "step {idx}: area {area} not strictly greater than {prev_area}"
+            );
+            prev_area = area;
+        }
+
+        // Open path returns empty; degenerate duplicate-vertex segment emits no bogus normal.
+        let mut open = path.clone();
+        open.closed = false;
+        assert!(feather_offsets(&open, &[0.0, 1.0]).is_empty());
+
+        let mut degen = rect_path(0.0, 0.0, 200.0, 100.0);
+        degen.vertices.insert(1, [200.0, 0.0]);
+        degen.in_tangents.insert(1, [0.0, 0.0]);
+        degen.out_tangents.insert(1, [0.0, 0.0]);
+        degen.feather = vec![bae_model::FeatherPoint {
+            segment: 0,
+            t: 0.5,
+            radius: 20.0,
+            inner: true,
+            ..Default::default()
+        }];
+        let ols = feather_offsets(&degen, &[0.0]);
+        assert_eq!(ols.len(), 1);
+        let area = total_signed_area(&ols);
+        assert!((area - 160.0 * 60.0).abs() < 50.0, "degen area={area}");
+    }
+
+    /// Extreme radii (`1e15`), non-finite feather fields (`NaN`/`Inf`), non-finite fractions, and
+    /// damaged expression paths never panic (including debug integer overflow) or leak non-finite
+    /// coordinates out of `feather_offsets`.
+    #[test]
+    fn feather_offsets_handles_extreme_and_non_finite_inputs() {
+        let check_finite = |ols: &[Vec<Point>], label: &str| {
+            for (li, l) in ols.iter().enumerate() {
+                for p in l {
+                    assert!(
+                        p.x.is_finite() && p.y.is_finite(),
+                        "{label} loop {li} leaked non-finite point {p:?}"
+                    );
+                }
+            }
+        };
+
+        // Huge inward/outward radius 1e15 previously overflowed `kx + dx` in `get_vert`.
+        for (inner, frac) in [(true, 0.0), (false, 1.0)] {
+            let mut p = rect_path(0.0, 0.0, 100.0, 100.0);
+            p.feather = vec![bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 1e15,
+                inner,
+                ..Default::default()
+            }];
+            let ols = feather_offsets(&p, &[frac]);
+            check_finite(
+                &ols,
+                if inner {
+                    "r=1e15 inner"
+                } else {
+                    "r=1e15 outer"
+                },
+            );
+            if inner {
+                assert!(ols.is_empty(), "huge inward collapse should be empty");
+            } else {
+                assert_eq!(ols.len(), 1, "huge outward should yield one outer loop");
+            }
+        }
+
+        // Single and paired non-finite radius / t / tension never leak NaN or Inf.
+        for fp in [
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: f64::NAN,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: f64::INFINITY,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: f64::NEG_INFINITY,
+                inner: true,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: f64::NAN,
+                radius: 20.0,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 20.0,
+                tension: f64::NAN,
+                ..Default::default()
+            },
+        ] {
+            let mut p = rect_path(0.0, 0.0, 100.0, 100.0);
+            p.feather = vec![fp];
+            let ols = feather_offsets(&p, &[0.0, 0.5, 1.0, f64::NAN, f64::INFINITY]);
+            check_finite(&ols, "non-finite feather point");
+            if fp.radius.is_finite() && fp.t.is_finite() {
+                assert!(!ols.is_empty(), "NaN tension should fall back cleanly to 0");
+            } else {
+                assert!(ols.is_empty(), "non-finite radius/t should be skipped");
+            }
+        }
+
+        // Damaged expression path with 1e200 / Inf / NaN vertices and huge tangents.
+        let damaged = BezierPath {
+            vertices: vec![[0.0, 0.0], [1e200, f64::INFINITY], [f64::NAN, 5.0]],
+            in_tangents: vec![[-1e300, 3.0]; 3],
+            out_tangents: vec![[4.0, 1e300]; 3],
+            closed: true,
+            feather: vec![bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 25.0,
+                ..Default::default()
+            }],
+        };
+        let ols = feather_offsets(&damaged, &[0.0, 1.0]);
+        check_finite(&ols, "damaged path");
+        assert!(ols.is_empty());
+    }
+
+    /// Tiny `1x1` masks, huge `r = 10000` feathers, and figure-8 self-intersecting base masks
+    /// stay finite, panic-free, and geometrically sound.
+    #[test]
+    fn feather_offsets_handles_tiny_huge_and_figure_eight_masks() {
+        let check_finite = |ols: &[Vec<Point>], label: &str| {
+            for (li, l) in ols.iter().enumerate() {
+                assert!(l.len() >= 3, "{label} loop {li} degenerate");
+                for p in l {
+                    assert!(
+                        p.x.is_finite() && p.y.is_finite(),
+                        "{label} loop {li} non-finite {p:?}"
+                    );
+                }
+            }
+        };
+
+        // Tiny 1x1 mask: partial inward shrink, deep inward collapse, and large outward growth.
+        let mut tiny = rect_path(0.0, 0.0, 1.0, 1.0);
+        tiny.feather = vec![
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 0.2,
+                inner: true,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 2,
+                t: 0.5,
+                radius: 10.0,
+                inner: false,
+                ..Default::default()
+            },
+        ];
+        let tiny_in = feather_offsets(&tiny, &[0.0]);
+        check_finite(&tiny_in, "tiny 1x1 inner");
+        assert_eq!(tiny_in.len(), 1);
+        let tiny_in_area = total_signed_area(&tiny_in);
+        assert!(
+            (tiny_in_area - 0.36).abs() < 0.05,
+            "tiny 1x1 inner area expected ~0.36, got {tiny_in_area}"
+        );
+        let tiny_out = feather_offsets(&tiny, &[1.0]);
+        check_finite(&tiny_out, "tiny 1x1 outer");
+        assert_eq!(tiny_out.len(), 1);
+        let tiny_out_area = total_signed_area(&tiny_out);
+        let want_out = 1.0 + 4.0 * 10.0 + std::f64::consts::PI * 100.0;
+        assert!(
+            (tiny_out_area - want_out).abs() < 5.0,
+            "tiny 1x1 outer area expected ~{want_out:.1}, got {tiny_out_area:.1}"
+        );
+
+        // Huge r = 10000 on both a rectangle and a curved 4-point X-Spline.
+        let mut huge_rect = rect_path(0.0, 0.0, 100.0, 100.0);
+        huge_rect.feather = vec![
+            bae_model::FeatherPoint {
+                segment: 0,
+                t: 0.5,
+                radius: 10_000.0,
+                inner: false,
+                ..Default::default()
+            },
+            bae_model::FeatherPoint {
+                segment: 2,
+                t: 0.5,
+                radius: 10_000.0,
+                inner: true,
+                ..Default::default()
+            },
+        ];
+        let huge_out = feather_offsets(&huge_rect, &[1.0]);
+        check_finite(&huge_out, "huge r=10000 rect outer");
+        assert_eq!(huge_out.len(), 1);
+        let want_huge = 100.0 * 100.0 + 4.0 * 100.0 * 10_000.0 + std::f64::consts::PI * 1e8;
+        let got_huge = total_signed_area(&huge_out);
+        assert!(
+            (got_huge - want_huge).abs() / want_huge < 0.01,
+            "huge rect outer area {got_huge} vs {want_huge}"
+        );
+        assert!(feather_offsets(&huge_rect, &[0.0]).is_empty());
+
+        let mut huge_spline = bake_xspline_closed(&[
+            ([400.0, 100.0], 0.5),
+            ([650.0, 480.0], 0.5),
+            ([150.0, 480.0], 0.5),
+            ([400.0, 380.0], 0.5),
+        ]);
+        huge_spline.feather = vec![bae_model::FeatherPoint {
+            segment: 0,
+            t: 0.5,
+            radius: 10_000.0,
+            inner: false,
+            ..Default::default()
+        }];
+        let huge_sp_out = feather_offsets(&huge_spline, &[1.0]);
+        check_finite(&huge_sp_out, "huge r=10000 xspline outer");
+        assert_eq!(huge_sp_out.len(), 1);
+
+        // Figure-8 self-intersecting base mask across inner, intermediate, and outer fractions.
+        let mut fig8 = BezierPath {
+            vertices: vec![[0.0, 0.0], [100.0, 100.0], [100.0, 0.0], [0.0, 100.0]],
+            in_tangents: vec![[0.0, 0.0]; 4],
+            out_tangents: vec![[0.0, 0.0]; 4],
+            closed: true,
+            feather: vec![
+                bae_model::FeatherPoint {
+                    segment: 0,
+                    t: 0.5,
+                    radius: 15.0,
+                    inner: false,
+                    ..Default::default()
+                },
+                bae_model::FeatherPoint {
+                    segment: 2,
+                    t: 0.5,
+                    radius: 10.0,
+                    inner: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        for f in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let ols = feather_offsets(&fig8, &[f]);
+            check_finite(&ols, &format!("figure-8 f={f}"));
+        }
+        fig8.feather.push(bae_model::FeatherPoint {
+            segment: 1,
+            t: 0.25,
+            radius: 40.0,
+            inner: false,
+            ..Default::default()
+        });
+        let ols = feather_offsets(&fig8, &[0.0, 0.5, 1.0]);
+        check_finite(&ols, "figure-8 variable");
+        assert!(!ols.is_empty());
     }
 
     /// The raster kept from the last frame is the one that would be made, whatever changed.

@@ -338,6 +338,8 @@ pub mod ids {
     pub const SPLIT_LOCKED: &str = "motion.view.split_with_new_locked_viewer";
     /// New Viewer (Opt/Alt+Shift+N in a viewer).
     pub const NEW_VIEWER: &str = "motion.view.new_viewer";
+    /// Cycle the Pen tool's spline solver mode (Bezier -> B-Spline -> X-Spline).
+    pub const CYCLE_SPLINE_MODE: &str = "motion.tools.cycle_spline_mode";
 }
 
 /// `(action id, English title, default chord, what it does)`; chords from AE 26's
@@ -593,6 +595,7 @@ pub fn actions() -> impl Iterator<Item = (&'static str, &'static str)> {
             (ids::FREE_TRANSFORM, "Free Transform Points"),
             (ids::SPLIT_LOCKED, "Split with New Locked Viewer"),
             (ids::NEW_VIEWER, "New Viewer"),
+            (ids::CYCLE_SPLINE_MODE, "Cycle Spline Mode"),
             (crate::viewer::ZOOM_100, "Zoom to 100%"),
             (crate::viewer::FIT_UP_TO_100, "Fit up to 100%"),
             (crate::viewer::ZOOM_IN_RESIZE, "Zoom In and Resize"),
@@ -1091,6 +1094,8 @@ pub struct ToolOptions {
     pub bezier_path: bool,
     /// Pen: RotoBezier.
     pub roto_bezier: bool,
+    /// Pen: spline solver mode (`bezier`, `b_spline`, or `x_spline`).
+    pub spline_mode: bae_motion::spline::SplineMode,
     /// Tool Creates Mask (on a selected shape layer) instead of Tool Creates Shape.
     pub creates_mask: bool,
     /// Snapping (Selection, Rotation, Pan Behind, shape and pen tools).
@@ -1162,6 +1167,7 @@ impl Default for ToolOptions {
             stroke_width: 2.0,
             bezier_path: false,
             roto_bezier: false,
+            spline_mode: bae_motion::spline::SplineMode::Bezier,
             creates_mask: false,
             snapping: false,
             snap_edges: false,
@@ -1535,6 +1541,17 @@ impl ActionHandler for ToolActions {
             new_viewer(cx);
             return true;
         }
+        if inv.id == ids::CYCLE_SPLINE_MODE {
+            use bae_motion::spline::SplineMode;
+            let tools = shared(cx.resources);
+            let mut t = tools.lock();
+            t.options.spline_mode = match t.options.spline_mode {
+                SplineMode::Bezier => SplineMode::BSpline,
+                SplineMode::BSpline => SplineMode::XSpline,
+                SplineMode::XSpline => SplineMode::Bezier,
+            };
+            return true;
+        }
         if inv.id == ids::FREE_TRANSFORM {
             let tools = shared(cx.resources);
             let mut t = tools.lock();
@@ -1637,6 +1654,10 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("px", "像素"),
     ("Bezier Path", "贝塞尔曲线路径"),
     ("RotoBezier", "RotoBezier"),
+    ("Spline:", "样条："),
+    ("Nuke B-Spline", "Nuke B 样条"),
+    ("Mocha X-Spline", "Mocha X 样条"),
+    ("Cycle Spline Mode", "切换样条模式"),
     ("Snapping", "对齐"),
     (
         "Snap to edges extended beyond layer bounds",

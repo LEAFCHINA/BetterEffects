@@ -187,3 +187,680 @@ fn feather_hold_and_angle_target_only_the_right_clicked_point() {
     h.right_click(275., 125.);
     assert!(h.labeled("Hold").is_some());
 }
+
+fn collect_paths<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::PathShape>) {
+    match shape {
+        egui::Shape::Path(p) => out.push(p),
+        egui::Shape::Vec(v) => {
+            for s in v {
+                collect_paths(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assert_no_sharp_corners(ps: &egui::epaint::PathShape, label: &str) {
+    let n = ps.points.len();
+    if n < 3 {
+        assert!(!ps.closed, "{label}: closed polyline with < 3 points");
+        return;
+    }
+    let indices = if ps.closed { 0..n } else { 1..n - 1 };
+    for k in indices {
+        let [a, b, c] = [k + n - 1, k, k + 1].map(|i| ps.points[i % n]);
+        let dot = (b - a).dot(c - b);
+        assert!(
+            dot >= 0.0,
+            "{label}: sharp corner at {k} (closed={}): a={a:?} b={b:?} c={c:?} dot={dot}",
+            ps.closed
+        );
+    }
+}
+
+#[test]
+fn xspline_feather_tool_emits_no_sharp_miter_corners_or_junction_hairpins() {
+    let mut h = H::new();
+    let solid = h.solid([640.0, 360.0], [320.0, 180.0]);
+    h.run(
+        "mask.create",
+        json!({"layer": solid, "kind": "rect", "position": [320.0, 180.0], "size": [100.0, 100.0]}),
+    );
+    let mask = h.children(&solid.child("masks").unwrap())[0].clone();
+
+    let ctrl = bae_motion::spline::SplineControl {
+        closed: true,
+        points: vec![
+            bae_motion::spline::SplinePoint::new([120.0, 80.0], 0.6),
+            bae_motion::spline::SplinePoint::new([420.0, 80.0], 0.5),
+            bae_motion::spline::SplinePoint::new([420.0, 180.0], 0.7),
+            bae_motion::spline::SplinePoint::new([250.0, 180.0], 0.5),
+            bae_motion::spline::SplinePoint::new([250.0, 300.0], 0.6),
+            bae_motion::spline::SplinePoint::new([120.0, 300.0], 0.5),
+        ],
+        snapshot: None,
+    };
+    h.run(
+        "spline.set_points",
+        json!({"path": mask, "mode": "x_spline", "control": ctrl}),
+    );
+
+    let mut baked = h.bezier(&mask);
+    let segs = bae_motion::path::segment_count(&baked);
+    assert!(segs > ctrl.points.len());
+    baked.feather = vec![
+        bae_model::FeatherPoint {
+            segment: 1,
+            t: 0.5,
+            radius: 35.0,
+            inner: false,
+            ..Default::default()
+        },
+        bae_model::FeatherPoint {
+            segment: segs as u32 / 3,
+            t: 0.4,
+            radius: 45.0,
+            inner: true,
+            ..Default::default()
+        },
+        bae_model::FeatherPoint {
+            segment: (2 * segs / 3) as u32,
+            t: 0.6,
+            radius: 50.0,
+            inner: false,
+            ..Default::default()
+        },
+        bae_model::FeatherPoint {
+            segment: (segs - 1) as u32,
+            t: 0.3,
+            radius: 30.0,
+            inner: true,
+            ..Default::default()
+        },
+    ];
+    let mut params = serde_json::to_value(&baked).unwrap();
+    params["path"] = json!(mask);
+    h.run("path.set_vertices", params);
+
+    // Offset contours should not contain sub-pixel 180-degree hairpin Z-folds.
+    let offsets = bae_render::mask::feather_offsets(&baked, &[0.0, 1.0]);
+    assert_eq!(offsets.len(), 2);
+    for (ci, line) in offsets.iter().enumerate() {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        for q in line {
+            let p = [q.x, q.y];
+            if pts
+                .last()
+                .is_none_or(|prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-6)
+            {
+                pts.push(p);
+            }
+        }
+        if pts.len() > 1 {
+            let first = pts[0];
+            let last = *pts.last().unwrap();
+            if (last[0] - first[0]).hypot(last[1] - first[1]) <= 1e-6 {
+                pts.pop();
+            }
+        }
+        let n = pts.len();
+        assert!(n >= 3, "contour {ci} too short: {n}");
+        for k in 0..n {
+            let a = pts[(k + n - 1) % n];
+            let b = pts[k];
+            let c = pts[(k + 1) % n];
+            let v1 = [b[0] - a[0], b[1] - a[1]];
+            let v2 = [c[0] - b[0], c[1] - b[1]];
+            let l1 = v1[0].hypot(v1[1]);
+            let l2 = v2[0].hypot(v2[1]);
+            if l1 < 1.0 && l2 < 1.0 {
+                let cos = (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2);
+                assert!(
+                    cos > -0.95,
+                    "contour {ci} sub-pixel hairpin at {k}: l1={l1} l2={l2} cos={cos}"
+                );
+            }
+        }
+    }
+
+    // Rendered Mask Feather outlines must contain zero unsplit sharp corners.
+    h.select(&[&solid]);
+    h.tools().lock().set(Tool::MaskFeather);
+    h.frame(Vec::new(), Modifiers::NONE);
+    let feather_color = crate::viewer::overlay::mask_color(&h.stage, &mask).gamma_multiply(0.6);
+    let mut emitted = 0usize;
+    let mut paths = Vec::new();
+    for cs in &h.shapes {
+        paths.clear();
+        collect_paths(&cs.shape, &mut paths);
+        for ps in &paths {
+            if ps.stroke.color == egui::epaint::ColorMode::Solid(feather_color)
+                && ps.stroke.width > 0.0
+            {
+                emitted += 1;
+                assert_no_sharp_corners(ps, "feather_tool outline");
+            }
+        }
+    }
+    assert!(
+        emitted >= 2,
+        "expected feather outline shapes, got {emitted}"
+    );
+}
+
+#[test]
+fn stroke_polyline_splits_duplicates_hairpins_two_point_loops_and_sharp_polygons() {
+    let stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    let check = |shapes: Vec<egui::Shape>, label: &str| {
+        let mut paths = Vec::new();
+        for s in &shapes {
+            paths.clear();
+            collect_paths(s, &mut paths);
+            for ps in &paths {
+                assert_no_sharp_corners(ps, label);
+            }
+        }
+    };
+
+    // Empty and single-point polylines emit nothing.
+    assert!(crate::viewer::overlay::stroke_polyline(vec![], true, stroke).is_empty());
+    assert!(crate::viewer::overlay::stroke_polyline(vec![pos2(1.0, 2.0)], true, stroke).is_empty());
+
+    // Duplicate consecutive points and trailing wrap duplicate collapse to a 2-point open line.
+    let two_pt = crate::viewer::overlay::stroke_polyline(
+        vec![
+            pos2(10.0, 10.0),
+            pos2(10.0, 10.0),
+            pos2(50.0, 10.0),
+            pos2(50.0, 10.0),
+            pos2(10.0, 10.0),
+        ],
+        true,
+        stroke,
+    );
+    assert_eq!(two_pt.len(), 1);
+    check(two_pt, "2-point closed loop");
+
+    // 180-degree hairpin reversal (open and closed).
+    let open_hairpin = crate::viewer::overlay::stroke_polyline(
+        vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(0.0, 0.0)],
+        false,
+        stroke,
+    );
+    assert_eq!(open_hairpin.len(), 2);
+    check(open_hairpin, "open hairpin");
+
+    let closed_hairpin = crate::viewer::overlay::stroke_polyline(
+        vec![
+            pos2(0.0, 0.0),
+            pos2(100.0, 0.0),
+            pos2(20.0, 0.0),
+            pos2(0.0, 50.0),
+        ],
+        true,
+        stroke,
+    );
+    assert!(closed_hairpin.len() >= 2);
+    check(closed_hairpin, "closed hairpin");
+
+    // All-sharp polygon (acute triangle) splits into 3 separate open segments.
+    let acute_tri = crate::viewer::overlay::stroke_polyline(
+        vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(50.0, 200.0)],
+        true,
+        stroke,
+    );
+    assert_eq!(acute_tri.len(), 3);
+    check(acute_tri, "acute triangle");
+
+    // Non-finite points (leading, interior, trailing) are always skipped.
+    let with_non_finite = crate::viewer::overlay::stroke_polyline(
+        vec![
+            pos2(f32::NAN, 0.0),
+            pos2(10.0, 10.0),
+            pos2(f32::INFINITY, 20.0),
+            pos2(40.0, 10.0),
+            pos2(80.0, 10.0),
+            pos2(10.0, f32::NEG_INFINITY),
+        ],
+        false,
+        stroke,
+    );
+    assert_eq!(with_non_finite.len(), 1);
+    let mut paths = Vec::new();
+    for s in &with_non_finite {
+        collect_paths(s, &mut paths);
+    }
+    assert_eq!(paths.len(), 1);
+    assert!(
+        paths[0]
+            .points
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+    );
+    assert_eq!(paths[0].points.len(), 3);
+    assert!(
+        crate::viewer::overlay::stroke_polyline(
+            vec![pos2(f32::NAN, f32::NAN), pos2(f32::INFINITY, 0.0)],
+            true,
+            stroke,
+        )
+        .is_empty()
+    );
+}
+
+fn collect_feather_outlines(h: &H, mask: &PrimPath) -> Vec<egui::epaint::PathShape> {
+    let feather_color = crate::viewer::overlay::mask_color(&h.stage, mask).gamma_multiply(0.6);
+    let mut out = Vec::new();
+    let mut paths = Vec::new();
+    for cs in &h.shapes {
+        paths.clear();
+        collect_paths(&cs.shape, &mut paths);
+        for ps in &paths {
+            if ps.stroke.color == egui::epaint::ColorMode::Solid(feather_color)
+                && ps.stroke.width > 0.0
+            {
+                out.push((*ps).clone());
+            }
+        }
+    }
+    out
+}
+
+fn find_accent_dot(shapes: &[egui::epaint::ClippedShape]) -> Option<Pos2> {
+    fn search(shape: &egui::Shape) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Circle(c)
+                if c.fill == bae_ui::theme::color::ACCENT && (c.radius - 3.5).abs() < 0.01 =>
+            {
+                Some(c.center)
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(search),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|cs| search(&cs.shape))
+}
+
+fn screen_bbox(polylines: &[egui::epaint::PathShape]) -> Option<Rect> {
+    let mut rect: Option<Rect> = None;
+    for ps in polylines {
+        for &p in &ps.points {
+            rect = Some(match rect {
+                Some(r) => r.union(Rect::from_min_max(p, p)),
+                None => Rect::from_min_max(p, p),
+            });
+        }
+    }
+    rect
+}
+
+fn max_edge_len(ps: &egui::epaint::PathShape) -> f32 {
+    let n = ps.points.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let count = if ps.closed { n } else { n - 1 };
+    (0..count)
+        .map(|i| ps.points[i].distance(ps.points[(i + 1) % n]))
+        .fold(0.0_f32, f32::max)
+}
+
+fn assert_frame_clean(h: &H, mask: &PrimPath, label: &str, max_allowed_edge: f32) -> Rect {
+    let outlines = collect_feather_outlines(h, mask);
+    assert!(!outlines.is_empty(), "{label}: expected feather outlines");
+    for (i, ps) in outlines.iter().enumerate() {
+        for &p in &ps.points {
+            assert!(
+                p.x.is_finite() && p.y.is_finite(),
+                "{label} [{i}]: non-finite point {p:?}"
+            );
+        }
+        assert_no_sharp_corners(ps, &format!("{label} [{i}]"));
+        let edge = max_edge_len(ps);
+        assert!(
+            edge <= max_allowed_edge,
+            "{label} [{i}]: unexpectedly long straight chord {edge:.2} > {max_allowed_edge:.2}"
+        );
+    }
+    screen_bbox(&outlines).unwrap()
+}
+
+fn inner_contour_bbox(
+    path: &bae_model::BezierPath,
+    to_screen_layer: &impl Fn([f64; 2]) -> Pos2,
+) -> Option<Rect> {
+    let mut rect: Option<Rect> = None;
+    for line in bae_render::mask::feather_offsets(path, &[0.0]) {
+        for q in line {
+            let p = to_screen_layer([q.x, q.y]);
+            rect = Some(match rect {
+                Some(r) => r.union(Rect::from_min_max(p, p)),
+                None => Rect::from_min_max(p, p),
+            });
+        }
+    }
+    rect
+}
+
+fn run_spline_feather_press_drag_scenario(
+    mode: bae_motion::spline::SplineMode,
+    with_existing_inner: bool,
+) {
+    let label = format!("{mode:?} (existing_inner={with_existing_inner})");
+    let mut h = H::new();
+    let solid = h.solid([900.0, 700.0], [320.0, 180.0]);
+    h.run(
+        "mask.create",
+        json!({"layer": solid, "kind": "rect", "position": [320.0, 180.0], "size": [100.0, 100.0]}),
+    );
+    let mask = h.children(&solid.child("masks").unwrap())[0].clone();
+
+    let weight = mode.default_weight();
+    let ctrl = bae_motion::spline::SplineControl {
+        closed: true,
+        points: vec![
+            bae_motion::spline::SplinePoint::new([500.0, 120.0], weight),
+            bae_motion::spline::SplinePoint::new([680.0, 500.0], weight),
+            bae_motion::spline::SplinePoint::new([280.0, 520.0], weight),
+            bae_motion::spline::SplinePoint::new([340.0, 340.0], weight),
+        ],
+        snapshot: None,
+    };
+    h.run(
+        "spline.set_points",
+        json!({"path": mask, "mode": mode, "control": ctrl}),
+    );
+
+    let mut baked = h.bezier(&mask);
+    let seg_count = bae_motion::path::segment_count(&baked);
+    // Three outer feather points around ~9:30, 12:00, and 4:00.
+    let mut feather = vec![
+        bae_model::FeatherPoint {
+            segment: 0,
+            t: 0.5,
+            radius: 110.0,
+            inner: false,
+            ..Default::default()
+        },
+        bae_model::FeatherPoint {
+            segment: (seg_count / 3) as u32,
+            t: 0.5,
+            radius: 130.0,
+            inner: false,
+            ..Default::default()
+        },
+        bae_model::FeatherPoint {
+            segment: (3 * seg_count / 4) as u32,
+            t: 0.2,
+            radius: 120.0,
+            inner: false,
+            ..Default::default()
+        },
+    ];
+    if with_existing_inner {
+        let right_seg = if seg_count >= 16 { 4 } else { seg_count / 4 };
+        feather.push(bae_model::FeatherPoint {
+            segment: right_seg as u32,
+            t: 0.7126,
+            radius: 20.0,
+            inner: true,
+            ..Default::default()
+        });
+    }
+    baked.feather = feather;
+    let mut params = serde_json::to_value(&baked).unwrap();
+    params["path"] = json!(mask);
+    h.run("path.set_vertices", params);
+
+    h.select(&[&solid]);
+    h.tools().lock().set(Tool::MaskFeather);
+    // Run one initial frame so `last_view` and baseline outlines are populated.
+    h.frame(Vec::new(), Modifiers::NONE);
+    let view = h.viewer.last_view.expect("view cached");
+    let to_comp = h
+        .viewer
+        .last_comp
+        .as_ref()
+        .and_then(|c| c.layer(&solid))
+        .expect("solid layer")
+        .world_matrix;
+    let to_screen_layer = |p: [f64; 2]| {
+        let w = to_comp.project_point3(bae_anim::glam::DVec3::new(p[0], p[1], 0.0));
+        view.to_screen(bae_anim::glam::DVec2::new(w.x, w.y))
+    };
+    let max_chord = (28.0 * view.scale).max(20.0);
+    let baseline_bbox = assert_frame_clean(&h, &mask, &format!("{label} baseline"), max_chord);
+    let baseline_inner_bbox =
+        inner_contour_bbox(&baked, &to_screen_layer).expect("baseline inner contour");
+
+    // Find the leftmost baked point (around 9 o'clock), away from existing feather handles.
+    let mut left_u = 0.0;
+    let mut left_x = f64::INFINITY;
+    for seg in 0..seg_count {
+        for k in 0..16 {
+            let t = k as f64 / 16.0;
+            let u = seg as f64 + t;
+            if let Some((at, _)) = bae_render::mask::path_frame(&baked, u)
+                && at[0] < left_x
+            {
+                let h_screen = to_screen_layer(at);
+                let far_from_existing = baked.feather.iter().all(|f| {
+                    let Some((fat, fn_)) =
+                        bae_render::mask::path_frame(&baked, f64::from(f.segment) + f.t)
+                    else {
+                        return true;
+                    };
+                    let r = if f.inner || f.radius < 0.0 {
+                        -f.radius.abs()
+                    } else {
+                        f.radius.abs()
+                    };
+                    let fh = to_screen_layer([fat[0] + fn_[0] * r, fat[1] + fn_[1] * r]);
+                    fh.distance(h_screen) > 12.0
+                });
+                if far_from_existing {
+                    left_x = at[0];
+                    left_u = u;
+                }
+            }
+        }
+    }
+    let (at, n) = bae_render::mask::path_frame(&baked, left_u).expect("left frame");
+
+    // Press 2 screen px inward along `-n` (inside SEGMENT_PICK = 4.0 px).
+    let press_offset = -2.0 / f64::from(view.scale.max(1e-4));
+    let press_local = [at[0] + n[0] * press_offset, at[1] + n[1] * press_offset];
+    let press_screen = to_screen_layer(press_local);
+    h.move_to(press_screen, Modifiers::NONE, Vec::new());
+    let r = h.pointer_button(press_screen, true, Modifiers::NONE);
+    assert!(r.invocations.is_empty(), "{label}: no command on press");
+
+    // Press frame T must immediately draw the previewed path contours, not pre-press `p.path`.
+    let (_, press_preview) = h
+        .viewer
+        .feather
+        .path_preview()
+        .expect("drag preview active");
+    assert_eq!(press_preview.feather.len(), baked.feather.len() + 1);
+    let press_fp = press_preview.feather.last().unwrap();
+    assert!(press_fp.inner, "{label}: press 2 px inside sets inner=true");
+    let expected_polylines: Vec<Vec<Pos2>> =
+        bae_render::mask::feather_offsets(&press_preview, &[0.0, 1.0])
+            .into_iter()
+            .flat_map(|line| {
+                let screen: Vec<Pos2> = line
+                    .into_iter()
+                    .map(|q| to_screen_layer([q.x, q.y]))
+                    .collect();
+                crate::viewer::overlay::stroke_polyline(
+                    screen,
+                    true,
+                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                )
+            })
+            .filter_map(|shape| match shape {
+                egui::Shape::Path(ps) => Some(ps.points),
+                _ => None,
+            })
+            .collect();
+    let press_outlines = collect_feather_outlines(&h, &mask);
+    assert_eq!(
+        press_outlines.len(),
+        expected_polylines.len(),
+        "{label}: press frame T contours must match updated drag path"
+    );
+    for (i, (got, exp)) in press_outlines.iter().zip(&expected_polylines).enumerate() {
+        assert_eq!(got.points.len(), exp.len(), "{label} [{i}]: point count");
+        for (a, b) in got.points.iter().zip(exp) {
+            assert!(
+                a.distance(*b) < 1e-3,
+                "{label} [{i}]: press frame T contour point {a:?} != {b:?}"
+            );
+        }
+    }
+    let dot_t = find_accent_dot(&h.shapes).expect("filled accent dot on press frame");
+    let expected_handle = {
+        let (hat, hn) =
+            bae_render::mask::path_frame(&press_preview, f64::from(press_fp.segment) + press_fp.t)
+                .unwrap();
+        let r = if press_fp.inner || press_fp.radius < 0.0 {
+            -press_fp.radius.abs()
+        } else {
+            press_fp.radius.abs()
+        };
+        to_screen_layer([hat[0] + hn[0] * r, hat[1] + hn[1] * r])
+    };
+    assert!(
+        dot_t.distance(expected_handle) < 0.5,
+        "{label}: press dot {dot_t:?} != expected handle {expected_handle:?}"
+    );
+    let press_bbox = assert_frame_clean(&h, &mask, &format!("{label} press T"), max_chord);
+    let press_inner_bbox =
+        inner_contour_bbox(&press_preview, &to_screen_layer).expect("press inner contour");
+    assert!(
+        press_bbox.width() >= baseline_bbox.width() * 0.9
+            && press_bbox.height() >= baseline_bbox.height() * 0.9
+            && press_inner_bbox.width() >= baseline_inner_bbox.width() * 0.9
+            && press_inner_bbox.height() >= baseline_inner_bbox.height() * 0.9,
+        "{label}: press frame T collapsed {press_bbox:?} (inner {press_inner_bbox:?}) vs baseline {baseline_bbox:?} (inner {baseline_inner_bbox:?})"
+    );
+
+    // Hold frame T+1 (now `apply_path_preview` also feeds `press_preview` into comp).
+    h.frame(Vec::new(), Modifiers::NONE);
+    let hold_bbox = assert_frame_clean(&h, &mask, &format!("{label} hold T+1"), max_chord);
+    assert!(
+        hold_bbox.width() >= baseline_bbox.width() * 0.9
+            && hold_bbox.height() >= baseline_bbox.height() * 0.9,
+        "{label}: hold frame T+1 bbox collapsed {hold_bbox:?} vs {baseline_bbox:?}"
+    );
+
+    // Drag inward to deep radius (130 layer px).
+    for step in 1..=6 {
+        let dist = press_offset + (-130.0 - press_offset) * (f64::from(step) / 6.0);
+        let p = to_screen_layer([at[0] + n[0] * dist, at[1] + n[1] * dist]);
+        let r = h.move_to(p, Modifiers::NONE, Vec::new());
+        assert!(r.invocations.is_empty());
+        assert_frame_clean(&h, &mask, &format!("{label} inward step {step}"), max_chord);
+    }
+
+    // Drag outward across r = 0 to outer side (+40 layer px).
+    for step in 1..=8 {
+        let dist = -130.0 + 170.0 * (f64::from(step) / 8.0);
+        let p = to_screen_layer([at[0] + n[0] * dist, at[1] + n[1] * dist]);
+        let r = h.move_to(p, Modifiers::NONE, Vec::new());
+        assert!(r.invocations.is_empty());
+        assert_frame_clean(
+            &h,
+            &mask,
+            &format!("{label} outward step {step}"),
+            max_chord,
+        );
+    }
+
+    let final_screen = to_screen_layer([at[0] + n[0] * 40.0, at[1] + n[1] * 40.0]);
+    let rel = h.pointer_button(final_screen, false, Modifiers::NONE);
+    h.apply(&rel);
+    assert_eq!(h.bezier(&mask).feather.len(), baked.feather.len() + 1);
+    let added = *h.bezier(&mask).feather.last().unwrap();
+    assert!(
+        !added.inner && (added.radius - 40.0).abs() < 2.0,
+        "{label}: unexpected final feather point {added:?}"
+    );
+    assert_frame_clean(&h, &mask, &format!("{label} released"), max_chord);
+}
+
+#[test]
+fn spline_mask_feather_press_drag_across_zero_has_no_collapse_or_lag() {
+    use bae_motion::spline::SplineMode;
+    for mode in [SplineMode::XSpline, SplineMode::BSpline] {
+        for with_existing_inner in [true, false] {
+            run_spline_feather_press_drag_scenario(mode, with_existing_inner);
+        }
+    }
+}
+
+#[test]
+fn mask_feather_handle_treats_negative_radius_as_inner_even_if_flag_false() {
+    let mut h = H::new();
+    let solid = h.layer("solid");
+    h.run(
+        "mask.create",
+        json!({"layer": solid, "kind": "rect", "position": [200.0, 150.0], "size": [200.0, 100.0]}),
+    );
+    let mask = h.children(&solid.child("masks").unwrap())[0].clone();
+    let mut path = h.bezier(&mask);
+    path.feather = vec![bae_model::FeatherPoint {
+        segment: 3,
+        t: 0.5,
+        radius: -20.0,
+        inner: false,
+        ..Default::default()
+    }];
+    let mut params = serde_json::to_value(&path).unwrap();
+    params["path"] = json!(mask);
+    h.run("path.set_vertices", params);
+
+    h.select(&[&solid]);
+    h.tools().lock().set(Tool::MaskFeather);
+    h.frame(Vec::new(), Modifiers::NONE);
+    let view = h.viewer.last_view.unwrap();
+    let to_comp = h
+        .viewer
+        .last_comp
+        .as_ref()
+        .and_then(|c| c.layer(&solid))
+        .unwrap()
+        .world_matrix;
+    let (at, n) = bae_render::mask::path_frame(&path, 3.5).unwrap();
+    let inner_world = to_comp.project_point3(bae_anim::glam::DVec3::new(
+        at[0] - n[0] * 20.0,
+        at[1] - n[1] * 20.0,
+        0.0,
+    ));
+    let expected = view.to_screen(bae_anim::glam::DVec2::new(inner_world.x, inner_world.y));
+    let color = crate::viewer::overlay::mask_color(&h.stage, &mask);
+    let mut centers = Vec::new();
+    fn find_rings(s: &egui::Shape, color: egui::Color32, out: &mut Vec<Pos2>) {
+        match s {
+            egui::Shape::Circle(c) if (c.radius - 3.5).abs() < 0.01 && c.stroke.color == color => {
+                out.push(c.center);
+            }
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    find_rings(child, color, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in &h.shapes {
+        find_rings(&cs.shape, color, &mut centers);
+    }
+    assert_eq!(centers.len(), 1, "expected 1 feather handle ring");
+    assert!(
+        centers[0].distance(expected) < 0.5,
+        "handle {:?} should sit on inner side {:?}",
+        centers[0],
+        expected
+    );
+}
