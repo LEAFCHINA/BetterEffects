@@ -20,7 +20,7 @@ env:
 jobs:
   macos-dmg:
     name: macOS arm64 DMG
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 90
     defaults:
       run:
