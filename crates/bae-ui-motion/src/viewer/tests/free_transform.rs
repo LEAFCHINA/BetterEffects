@@ -109,6 +109,7 @@ fn free_transform_anchor_moves_and_pivots_scale_and_rotation() {
         r.invocations
     );
     assert_eq!(h.bezier(&mask).vertices, before);
+    assert!(!h.viewer.select.free.as_ref().unwrap().previewing());
 
     // Cmd/Ctrl-drag the bottom-right handle (370, 205) to (390, 230): scales 2x
     // around the moved anchor (layer space (130, 50)), mapping (150, 75) -> (170, 100)
@@ -220,6 +221,83 @@ fn free_transform_uses_rotate_icon_cursor_and_live_mask_preview() {
     );
     let r = h.release((360.0, 200.0), Modifiers::NONE);
     one(&r, "path.set_vertices");
+}
+
+#[test]
+fn free_transform_holds_the_curve_and_box_until_the_command_lands() {
+    use bae_motion::spline::{SplineControl, SplineMode, SplinePoint};
+
+    for mode in [SplineMode::Bezier, SplineMode::BSpline, SplineMode::XSpline] {
+        let mut h = H::new();
+        let layer = h.solid([200.0, 100.0], [320.0, 180.0]);
+        h.run(
+            "mask.create",
+            json!({"layer": layer, "kind": "rect", "position": [100.0, 50.0], "size": [100.0, 50.0]}),
+        );
+        let mask = h.children(&layer.child("masks").unwrap())[0].clone();
+        if mode != SplineMode::Bezier {
+            let control = SplineControl {
+                closed: true,
+                points: h
+                    .bezier(&mask)
+                    .vertices
+                    .into_iter()
+                    .map(|pos| SplinePoint::new(pos, 0.5))
+                    .collect(),
+                snapshot: None,
+            };
+            h.run(
+                "spline.set_points",
+                json!({"path": mask, "mode": mode, "control": control}),
+            );
+        }
+        h.select(&[&layer]);
+        h.tools().lock().set(Tool::Selection);
+        h.tools().lock().free_transform_request = true;
+        h.frame(Vec::new(), Modifiers::NONE);
+        let before = h.bezier(&mask);
+        let revision = h.stage.revision();
+        let end = (360.0, 200.0);
+        h.drag_to((340.0, 190.0), end, Modifiers::NONE);
+        let f = h.viewer.select.free.as_ref().unwrap();
+        let curve = f.preview().clone();
+        let cage = f.preview_spline().cloned();
+        let center = f.center();
+        assert_ne!(curve, before);
+        assert_eq!(cage.is_some(), mode != SplineMode::Bezier);
+        let check = |h: &H| {
+            let f = h.viewer.select.free.as_ref().unwrap();
+            assert!(!f.dragging());
+            assert_eq!(f.preview(), &curve, "{mode:?}");
+            assert_eq!(f.preview_spline(), cage.as_ref(), "{mode:?}");
+            assert_eq!(f.center(), center, "{mode:?}");
+            let comp = h.viewer.last_comp.as_ref().unwrap();
+            assert_eq!(
+                comp.layer(&layer).unwrap().masks[0].shape,
+                curve,
+                "{mode:?}"
+            );
+        };
+        let r = h.release(end, Modifiers::NONE);
+        one(
+            &r,
+            if cage.is_some() {
+                "spline.set_points"
+            } else {
+                "path.set_vertices"
+            },
+        );
+        check(&h);
+        assert!(h.frame(Vec::new(), Modifiers::NONE).invocations.is_empty());
+        assert_eq!(h.stage.revision(), revision);
+        check(&h);
+        h.apply(&r);
+        assert!(!h.viewer.select.free.as_ref().unwrap().previewing());
+        check(&h);
+        h.stage.undo(&h.author).unwrap();
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(h.viewer.select.free.as_ref().unwrap().preview(), &before);
+    }
 }
 
 /// While the box is dragged the picture is the one there will be: for a path another layer's

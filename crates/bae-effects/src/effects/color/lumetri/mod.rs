@@ -45,23 +45,41 @@ pub enum LumetriLut {
 }
 
 impl LumetriLut {
-    /// Install a lazy reader for the fixed camera menu, after its four
+    /// Install a lazy reader for the fixed Input and Creative Look menus, after their four
     /// entries for None, Custom, Browse and the separator.
     pub fn register_camera_luts(read: fn(&str) -> Option<Vec<u8>>) {
         bae_color::lutfile::register_camera_luts(&menus::INPUT[4..], read);
+        bae_color::lutfile::register_look_luts(&menus::LOOK[4..], read);
     }
 
-    fn camera_input(self, choice: i64) -> Option<&'static str> {
-        if self != Self::Input || choice <= 4 {
+    fn preset_name(self, choice: i64) -> Option<&'static str> {
+        if choice <= 4 {
             return None;
         }
-        menus::INPUT.get(usize::try_from(choice).ok()? - 1).copied()
+        let table = match self {
+            Self::Input => menus::INPUT,
+            Self::Look => menus::LOOK,
+        };
+        table.get(usize::try_from(choice).ok()? - 1).copied()
+    }
+
+    fn preset_lut(self, choice: i64) -> Option<&'static [u8]> {
+        let name = self.preset_name(choice)?;
+        match self {
+            Self::Input => bae_color::lutfile::camera_lut(name),
+            Self::Look => bae_color::lutfile::look_lut(name),
+        }
     }
 
     /// Keep Browse available when a selected local preset is missing.
     pub fn missing_preset(self, choice: i64) -> bool {
-        self.camera_input(choice)
-            .is_none_or(bae_color::lutfile::camera_lut_missing)
+        let Some(name) = self.preset_name(choice) else {
+            return true;
+        };
+        match self {
+            Self::Input => bae_color::lutfile::camera_lut_missing(name),
+            Self::Look => bae_color::lutfile::look_lut_missing(name),
+        }
     }
 
     /// Primary menu, duplicate AE menu, embedded file.
@@ -105,25 +123,107 @@ impl LumetriLut {
         };
         let name = bae_color::lutfile::embedded_name(bytes)?;
         let (_, ext) = name.rsplit_once('.')?;
-        ["cube", "spi1d", "spi3d"]
+        ["cube", "spi1d", "spi3d", "itx"]
             .iter()
             .any(|s| ext.eq_ignore_ascii_case(s))
             .then_some(name)
     }
 
+    /// Resolves an unencrypted `ITX3` entry from AE's `param:0098` (`Embedded LUTs`) when this
+    /// slot needs one. `choice == 1` (`None`), explicit `param:0125`/`0126`, and found disk
+    /// presets always take precedence. Pass `lookup_disk = false` on the UI thread.
+    pub fn embedded_itx<'a>(
+        self,
+        get: impl Fn(u32) -> Option<&'a Value>,
+        lookup_disk: bool,
+    ) -> Option<&'a [u8]> {
+        let raw = match get(98) {
+            Some(Value::Bytes(bytes)) => bytes.as_ref(),
+            _ => return None,
+        };
+        let entries = bae_color::lutfile::ae_embedded_luts(raw);
+        if entries.is_empty() {
+            return None;
+        }
+        let slot_needs = |slot: Self| {
+            let [a, b, file] = slot.parameters();
+            let asset = get(file);
+            let choice = slot.choice(get(a), get(b), asset);
+            let has_own = matches!(asset, Some(Value::Bytes(_))) && Self::filename(asset).is_some();
+            match choice {
+                2 => !has_own,
+                c if c > 4 => match lookup_disk {
+                    true => slot.preset_lut(c).is_none(),
+                    false => slot.missing_preset(c),
+                },
+                _ => false,
+            }
+        };
+        match (self, entries.len()) {
+            (Self::Input, _) => slot_needs(Self::Input).then(|| entries[0]).flatten(),
+            // Avoid double-applying a single embedded entry to both Input and Look.
+            (Self::Look, 1) => (slot_needs(Self::Look) && !slot_needs(Self::Input))
+                .then(|| entries[0])
+                .flatten(),
+            (Self::Look, _) => slot_needs(Self::Look).then(|| entries[1]).flatten(),
+        }
+    }
+
+    /// Display name for an active `param:0098` embedded LUT (UI-thread safe, never touches disk).
+    pub fn embedded_display_name<'a>(
+        self,
+        get: impl Fn(u32) -> Option<&'a Value>,
+    ) -> Option<String> {
+        self.embedded_itx(&get, false)?;
+        let (name_id, path_id) = match self {
+            Self::Input => (95, 4),
+            Self::Look => (96, 24),
+        };
+        utf16le_text(get(name_id))
+            .or_else(|| {
+                utf16le_text(get(path_id)).and_then(|p| {
+                    p.rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .or_else(|| Some("Embedded LUT".to_owned()))
+    }
+
     fn bytes<'a>(self, p: &'a EffectParams<'_>) -> Option<&'a [u8]> {
         let [a, b, id] = self.parameters();
         let choice = self.choice(p.value(a), p.value(b), p.value(id));
-        if choice != 2 {
-            return self
-                .camera_input(choice)
-                .and_then(bae_color::lutfile::camera_lut);
-        }
-        match p.value(id) {
-            Some(Value::Bytes(data)) if Self::filename(p.value(id)).is_some() => Some(data),
+        match choice {
+            1 => None,
+            2 => match p.value(id) {
+                Some(Value::Bytes(data)) if Self::filename(p.value(id)).is_some() => Some(data),
+                _ => self.embedded_itx(|k| p.value(k), true),
+            },
+            c if c > 4 => self
+                .preset_lut(c)
+                .or_else(|| self.embedded_itx(|k| p.value(k), true)),
             _ => None,
         }
     }
+}
+
+fn utf16le_text(value: Option<&Value>) -> Option<String> {
+    let Value::Bytes(bytes) = value? else {
+        return None;
+    };
+    if bytes.as_ref() == [0xfe, 0xfe] {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|u| u16::from_le_bytes(*u))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// Runs on the import worker. Return only after the file can be rendered in either work format.
@@ -812,5 +912,120 @@ fn vignette_curve(u: &mut UniformWriter, amount: f64) {
     let out = u.bytes[at..at + 256].as_chunks_mut::<4>().0;
     for (out, (a, b)) in out.iter_mut().zip(pairs) {
         *out = [a[0], a[1], b[0], b[1]];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_itx3(scale_r: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + 8 * 12);
+        out.extend_from_slice(b"ITX3");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    for v in [r as f32 * scale_r, g as f32, b as f32] {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn ae_blob(records: &[&[u8]]) -> Value {
+        let mut out = Vec::new();
+        for (i, payload) in records.iter().enumerate() {
+            out.extend_from_slice(&[i as u8 + 1; 16]);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        Value::Bytes(out.into())
+    }
+
+    fn utf16(text: &str) -> Value {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        Value::Bytes(bytes.into())
+    }
+
+    #[test]
+    fn embedded_itx_respects_precedence_and_slot_rules() {
+        let first = make_itx3(1.0);
+        let second = make_itx3(0.5);
+        let mut values = BTreeMap::new();
+        values.insert(5, Value::Int(2));
+        values.insert(25, Value::Int(2));
+        values.insert(98, ae_blob(&[&first]));
+        values.insert(95, utf16("ARRI_LogC4"));
+        values.insert(4, utf16("/Volumes/T7/LUT/camera.cube"));
+
+        // Single embedded entry maps to Input only (never double-applied to Look).
+        assert_eq!(
+            LumetriLut::Input.embedded_itx(|id| values.get(&id), false),
+            Some(first.as_slice())
+        );
+        assert_eq!(
+            LumetriLut::Look.embedded_itx(|id| values.get(&id), false),
+            None
+        );
+        assert_eq!(
+            LumetriLut::Input.embedded_display_name(|id| values.get(&id)),
+            Some("ARRI_LogC4".into())
+        );
+
+        // Removing 0095 falls back to basename of UTF-16LE path 0004.
+        values.remove(&95);
+        assert_eq!(
+            LumetriLut::Input.embedded_display_name(|id| values.get(&id)),
+            Some("camera.cube".into())
+        );
+
+        // Setting Input to None (1) suppresses Input and lets Look consume the single entry.
+        values.insert(5, Value::Int(1));
+        assert_eq!(
+            LumetriLut::Input.embedded_itx(|id| values.get(&id), false),
+            None
+        );
+        assert_eq!(
+            LumetriLut::Look.embedded_itx(|id| values.get(&id), false),
+            Some(first.as_slice())
+        );
+        assert_eq!(
+            LumetriLut::Look.embedded_display_name(|id| values.get(&id)),
+            Some("Embedded LUT".into())
+        );
+
+        // Two entries map Input -> [0], Look -> [1].
+        values.insert(5, Value::Int(2));
+        values.insert(98, ae_blob(&[&first, &second]));
+        assert_eq!(
+            LumetriLut::Input.embedded_itx(|id| values.get(&id), false),
+            Some(first.as_slice())
+        );
+        assert_eq!(
+            LumetriLut::Look.embedded_itx(|id| values.get(&id), false),
+            Some(second.as_slice())
+        );
+
+        // Explicit param:0125 overrides param:0098.
+        let explicit = Value::Bytes(b"own.itx\0payload".to_vec().into());
+        assert_eq!(LumetriLut::filename(Some(&explicit)), Some("own.itx"));
+        values.insert(125, explicit);
+        assert_eq!(
+            LumetriLut::Input.embedded_itx(|id| values.get(&id), false),
+            None
+        );
     }
 }

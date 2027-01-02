@@ -867,6 +867,11 @@ impl TimelinePanel {
         // drawn last, so they take the clicks.
         let strip = Rect::from_x_y_ranges(ruler.left()..=head.right(), wa.y_range());
         self.comp_markers_ui(ui, cx, session, info, axis, strip);
+        let comp_ae_id = cx
+            .stage
+            .ae_id(&info.path)
+            .and_then(|id| i32::try_from(id).ok());
+        bae_raid_ui::timeline_overlay(ui, cx, strip, |t| axis.x(t), &info.path, comp_ae_id);
     }
 
     /// The time indicator goes where the ruler is clicked or dragged. Called before

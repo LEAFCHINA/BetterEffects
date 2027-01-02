@@ -97,6 +97,8 @@ bae-plugin-expr = { path = "crates/bae-plugin-expr" }
 bae-plugin-manifest = { path = "crates/bae-plugin-manifest" }
 bae-extendscript = { path = "crates/bae-extendscript" }
 bae-plugin-sdk = { path = "crates/bae-plugin-sdk" }
+bae-raid = { path = "crates/bae-raid" }
+bae-raid-ui = { path = "crates/bae-raid-ui" }
 bae-aex = { path = "crates/bae-aex" }
 bae-aex-host = { path = "crates/bae-aex-host" }
 bae-ipc = { path = "crates/bae-ipc" }
@@ -465,6 +467,10 @@ opt-level = "s"
 opt-level = "z"
 
 [profile.release.package.bae-ui-collab]
+opt-level = "z"
+[profile.release.package.bae-raid]
+opt-level = "z"
+[profile.release.package.bae-raid-ui]
 opt-level = "z"
 # ExtendScript, the language of AE scripts (.jsx / .jsxbin): only bae-script runs it,
 # one script per user action, like bae-script itself. AE expressions do not go through it.

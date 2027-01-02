@@ -731,6 +731,8 @@ pub struct Session {
     /// Composition viewers opened locked to a comp (View > Split with New
     /// Locked Viewer), by panel id, until they take it.
     pub(crate) viewer_pins: HashMap<String, PrimPath>,
+    /// One-shot viewer pan/zoom target emitted by `ui.goto` anchors.
+    pub pending_viewport: Option<bae_raid::ViewportJump>,
     /// Their indices.
     pub(crate) vertex_indices: Vec<usize>,
     /// Vertices of `vertex_path` the viewer selects next (after Set First
@@ -1160,6 +1162,7 @@ impl Session {
             flowchart_reveal: _,
             expr_errors: _,
             expression_checks: _,
+            pending_viewport: _,
         } = self;
         let copied_here = clipboard.is_some()
             || !content_clipboard.is_empty()

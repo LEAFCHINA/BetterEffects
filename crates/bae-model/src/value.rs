@@ -15,7 +15,7 @@ use crate::time::{FrameRate, Time};
 ///
 /// Serialized as `{"type": "<kind>", "value": ...}` so that JSON exported for agents
 /// and diffs is self-describing (an `Int` never turns into a `Float`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Value {
     Float(f64),
@@ -46,6 +46,29 @@ pub enum Value {
     FrameRate(FrameRate),
     /// A text layer's source text: one whole document per keyframe, as in AE.
     TextDocument(Box<TextDocument>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match self {
+            Self::Float(a) => matches!(other, Self::Float(b) if a == b),
+            Self::Int(a) => matches!(other, Self::Int(b) if a == b),
+            Self::Bool(a) => matches!(other, Self::Bool(b) if a == b),
+            Self::String(a) => matches!(other, Self::String(b) if a == b),
+            Self::Vec2(a) => matches!(other, Self::Vec2(b) if a == b),
+            Self::Vec3(a) => matches!(other, Self::Vec3(b) if a == b),
+            Self::Color(a) => matches!(other, Self::Color(b) if a == b),
+            Self::Bezier(a) => matches!(other, Self::Bezier(b) if Arc::ptr_eq(a, b) || a == b),
+            Self::Enum(a) => matches!(other, Self::Enum(b) if a == b),
+            Self::AssetRef(a) => matches!(other, Self::AssetRef(b) if a == b),
+            Self::PrimRef(a) => matches!(other, Self::PrimRef(b) if a == b),
+            Self::Bytes(a) => matches!(other, Self::Bytes(b) if a == b),
+            Self::FloatList(a) => matches!(other, Self::FloatList(b) if a == b),
+            Self::Time(a) => matches!(other, Self::Time(b) if a == b),
+            Self::FrameRate(a) => matches!(other, Self::FrameRate(b) if a == b),
+            Self::TextDocument(a) => matches!(other, Self::TextDocument(b) if a == b),
+        }
+    }
 }
 
 /// The type of a [`Value`], used for schemas and validation.
@@ -632,5 +655,46 @@ mod tests {
         drop(copy);
         let alone = one.into_vec();
         assert_eq!(alone.as_ptr(), at);
+    }
+
+    /// Equal Bezier paths sharing an `Arc` take the `Arc::ptr_eq` fast path;
+    /// distinct allocations still compare by content.
+    #[test]
+    fn bezier_value_uses_arc_ptr_eq_fast_path() {
+        let path = Arc::new(BezierPath {
+            vertices: vec![[0.0, 0.0], [100.0, 50.0]],
+            in_tangents: vec![[0.0, 0.0], [-10.0, 0.0]],
+            out_tangents: vec![[10.0, 0.0], [0.0, 0.0]],
+            closed: true,
+            feather: Vec::new(),
+        });
+        let a = Value::Bezier(Arc::clone(&path));
+        let b = Value::Bezier(Arc::clone(&path));
+        let c = Value::Bezier(Arc::new((*path).clone()));
+        let mut different = (*path).clone();
+        different.vertices[1][0] = 200.0;
+        let d = Value::Bezier(Arc::new(different));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_ne!(a, d);
+        assert_ne!(a, Value::Int(0));
+
+        // Same Arc with a NaN coordinate proves `Arc::ptr_eq` short-circuits
+        // before deep float comparison, whereas distinct Arcs compare false.
+        let nan_path = Arc::new(BezierPath {
+            vertices: vec![[f64::NAN, 0.0]],
+            in_tangents: vec![[0.0, 0.0]],
+            out_tangents: vec![[0.0, 0.0]],
+            closed: false,
+            feather: Vec::new(),
+        });
+        assert_eq!(
+            Value::Bezier(Arc::clone(&nan_path)),
+            Value::Bezier(Arc::clone(&nan_path))
+        );
+        assert_ne!(
+            Value::Bezier(Arc::clone(&nan_path)),
+            Value::Bezier(Arc::new((*nan_path).clone()))
+        );
     }
 }

@@ -133,6 +133,7 @@ pub mod shape_dash;
 pub mod shape_paint;
 pub mod solid;
 mod source_size;
+pub mod spline;
 pub mod stereo_rig;
 pub mod text;
 pub mod text_animators;
@@ -327,6 +328,7 @@ pub fn register_commands(r: &mut CommandRegistry) {
         r.register(InsertVertex),
         r.register(DeleteVertex),
         r.register(EditWhole),
+        r.register(spline::SetSpline),
         r.register(CreateText),
         r.register(ConvertTextOrientation),
         r.register(InterpretFootage),

@@ -1479,7 +1479,7 @@ fn browse_lumetri_look_commits_both_ae_selectors_and_owned_cube_in_one_edit() {
     struct Picker(PathBuf);
     impl FilePicker for Picker {
         fn open(&self, req: &OpenRequest) -> Vec<PathBuf> {
-            assert_eq!(req.filters[0].1, ["cube"]);
+            assert_eq!(req.filters[0].1, ["cube", "spi1d", "spi3d", "itx"]);
             vec![self.0.clone()]
         }
     }

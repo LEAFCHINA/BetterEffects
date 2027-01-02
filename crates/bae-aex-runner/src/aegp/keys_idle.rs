@@ -87,6 +87,23 @@ fn change(s: Option<StreamRef>, body: &str) -> Result<String, E> {
     on(s.ok_or_else(bad)?, body)
 }
 
+/// [`change`] for pure keyframe edits: if `node` is outside Effect Parade,
+/// keeps cached scene tree layouts valid across the resulting stamp bump.
+fn change_keys(s: StreamRef, node: Option<u32>, body: &str) -> Result<String, E> {
+    let safe = node
+        .filter(|&n| super::scene::is_non_effect_node(n))
+        .is_some();
+    let before = safe
+        .then(super::script::idle_stamp)
+        .flatten()
+        .map(|st| st.now);
+    let out = change(Some(s), body)?;
+    if let (Some(before), Some(after)) = (before, super::script::idle_stamp().map(|st| st.now)) {
+        super::scene::note_key_mutation(before, after);
+    }
+    Ok(out)
+}
+
 fn done(result: Result<String, E>) -> E {
     result.map_or_else(|e| e, |_| ok())
 }
@@ -114,6 +131,20 @@ fn kind(s: StreamRef) -> Result<i64, E> {
         }
         StreamRef::Mask { .. } => return Err(bad()),
     })
+}
+
+/// A stream's type, reusing the cached type on tree stream handles so
+/// keyframe writes do not reload the comp scene just to inspect stream kind.
+fn kind_of(h: Stream, s: StreamRef) -> Result<i64, E> {
+    if matches!(s, StreamRef::Tree { .. }) {
+        if let Some(cached) = streams::cached_type(h) {
+            return Ok(cached as i64);
+        }
+        let resolved = kind(s)?;
+        streams::cache_type(h, resolved as ae::AEGP_StreamType);
+        return Ok(resolved);
+    }
+    kind(s)
 }
 
 /// Whether `s`, a property of a layer's tree, may have keyframes.
@@ -176,17 +207,18 @@ unsafe fn literal(kind: i64, v: &ae::AEGP_StreamVal2, old: bool) -> Option<Strin
     })
 }
 
-/// [`literal`] of a value of `s`.
+/// [`literal`] of a value of `s`, reusing the stream handle's cached type.
 ///
 /// # Safety
 /// `v` is one of that stream.
-pub(super) unsafe fn literal_of(
+pub(super) unsafe fn literal_of_handle(
+    h: Stream,
     s: Option<StreamRef>,
     v: &ae::AEGP_StreamVal2,
     old: bool,
 ) -> Option<String> {
     // SAFETY: as the caller accepts.
-    unsafe { literal(kind(s?).ok()?, v, old) }
+    unsafe { literal(kind_of(h, s?).ok()?, v, old) }
 }
 
 /// A marker as a script makes one.
@@ -373,7 +405,7 @@ pub(super) fn time(s: StreamRef, at: Index, mode: ae::AEGP_LTimeMode, out: &mut 
 /// AEGP_GetNewKeyframeValue.
 pub(super) fn value(s: StreamRef, h: Stream, at: Index, out: &mut Value) -> E {
     let there = |_| crate::gaps::refused(NO_KEY);
-    match kind(s).and_then(|kind| Ok((kind, key(s, at).map_err(there)?))) {
+    match kind_of(h, s).and_then(|kind| Ok((kind, key(s, at).map_err(there)?))) {
         // A path or a text is no numbers: it is what the property is then.
         Ok((kind, k))
             if [ae::AEGP_StreamType_MASK, ae::AEGP_StreamType_TEXT_DOCUMENT]
@@ -435,8 +467,10 @@ fn insertion(s: StreamRef, when: &str) -> String {
         false => "p.setValueAtTime(t, p.valueAtTime(t, true));",
     };
     format!(
-        "var t = {when}; if (!(p.numKeys && Math.abs(p.keyTime(p.nearestKeyIndex(t)) - t) < 0.0001)) {{ {add} }} \
-         return String(p.nearestKeyIndex(t) - 1);"
+        "var t = {when}, k = 0; try {{ k = p.nearestKeyIndex(t); }} \
+         catch (e) {{ if (String(e && e.message).indexOf('no keyframes') < 0) throw e; }} \
+         if (!(k && Math.abs(p.keyTime(k) - t) < 0.0001)) {{ {add} k = p.nearestKeyIndex(t); }} \
+         return String(k - 1);"
     )
 }
 
@@ -448,11 +482,12 @@ unsafe extern "C" fn insert(
     out: *mut Index,
 ) -> E {
     // SAFETY: the plug-in's handle, time and out value.
-    let (s, t, out) = unsafe { (streams::stream(h), t.as_ref(), fresh(out)) };
+    let (s, node, t, out) =
+        unsafe { (streams::stream(h), streams::node(h), t.as_ref(), fresh(out)) };
     let (Some(s), Some(t)) = (s, t) else {
         return bad();
     };
-    let made = change(Some(s), &insertion(s, &at_time(mode, t)));
+    let made = change_keys(s, node, &insertion(s, &at_time(mode, t)));
     match made.and_then(|n| json::<Index>(n.trim())) {
         Ok(n) => {
             if let Some(out) = out {
@@ -464,17 +499,25 @@ unsafe extern "C" fn insert(
     }
 }
 
+/// A change to keyframe `at` of resolved stream `s`: `body` has it as `i`.
+fn change_key_on(s: StreamRef, node: Option<u32>, at: Index, body: &str) -> E {
+    let i = i64::from(at) + 1;
+    let body = format!(
+        "var i = {i}; if (i < 1 || i > p.numKeys) throw new Error('no such keyframe'); {body}"
+    );
+    done(change_keys(s, node, &body))
+}
+
 /// A change to keyframe `at` of stream `h`: `body` has it as `i`.
 ///
 /// # Safety
 /// `h` is the plug-in's handle.
 unsafe fn change_key(h: Stream, at: Index, body: &str) -> E {
-    let i = i64::from(at) + 1;
-    let body = format!(
-        "var i = {i}; if (i < 1 || i > p.numKeys) throw new Error('no such keyframe'); {body}"
-    );
     // SAFETY: as the caller accepts.
-    done(change(unsafe { streams::stream(h) }, &body))
+    let (Some(s), node) = (unsafe { streams::stream(h) }, unsafe { streams::node(h) }) else {
+        return bad();
+    };
+    change_key_on(s, node, at, body)
 }
 
 /// AEGP_DeleteKeyframe.
@@ -486,16 +529,18 @@ unsafe extern "C" fn delete(h: Stream, at: Index) -> E {
 /// AEGP_SetKeyframeValue.
 unsafe extern "C" fn set_value<const OLD: bool>(h: Stream, at: Index, v: *const Value) -> E {
     // SAFETY: the plug-in's handle and value.
-    let (s, v) = unsafe { (streams::stream(h), v.as_ref()) };
+    let (s, node, v) = unsafe { (streams::stream(h), streams::node(h), v.as_ref()) };
     let (Some(s), Some(v)) = (s, v) else {
         return bad();
     };
     // SAFETY: a value of that stream.
-    match kind(s).map(|kind| unsafe { literal(kind, &v.val, OLD) }) {
-        // SAFETY: the plug-in's handle.
-        Ok(Some(value)) => unsafe {
-            change_key(h, at, &format!("p.setValueAtKey(i, {});", within(&value)))
-        },
+    match kind_of(h, s).map(|kind| unsafe { literal(kind, &v.val, OLD) }) {
+        Ok(Some(value)) => change_key_on(
+            s,
+            node,
+            at,
+            &format!("p.setValueAtKey(i, {});", within(&value)),
+        ),
         Ok(None) => bad(),
         Err(e) => e,
     }
@@ -513,7 +558,7 @@ unsafe extern "C" fn tangents(
     let Some(s) = (unsafe { here(h) }) else {
         return bad();
     };
-    let k = match kind(s).map(is_place) {
+    let k = match kind_of(h, s).map(is_place) {
         Ok(true) => key(s, at),
         Ok(false) => return crate::gaps::refused(NO_PLACE),
         Err(e) => Err(e),
@@ -543,9 +588,16 @@ unsafe extern "C" fn set_tangents(
     after: *const Value,
 ) -> E {
     // SAFETY: the plug-in's handle and values.
-    let (s, before, after) = unsafe { (streams::stream(h), before.as_ref(), after.as_ref()) };
+    let (s, node, before, after) = unsafe {
+        (
+            streams::stream(h),
+            streams::node(h),
+            before.as_ref(),
+            after.as_ref(),
+        )
+    };
     let Some(s) = s else { return bad() };
-    let kind = match kind(s) {
+    let kind = match kind_of(h, s) {
         Ok(kind) if is_place(kind) => kind,
         Ok(_) => return crate::gaps::refused(NO_PLACE),
         Err(e) => return e,
@@ -560,8 +612,7 @@ unsafe extern "C" fn set_tangents(
         one(before, "p.keyInSpatialTangent(i)"),
         one(after, "p.keyOutSpatialTangent(i)")
     );
-    // SAFETY: the plug-in's handle.
-    unsafe { change_key(h, at, &body) }
+    change_key_on(s, node, at, &body)
 }
 
 /// AEGP_GetKeyframeTemporalEase: influences are parts of one here, of a hundred in scripts.
@@ -697,9 +748,17 @@ unsafe extern "C" fn set_label(h: Stream, at: Index, to: ae::A_long) -> E {
     unsafe { change_key(h, at, &format!("p.setLabelAtKey(i, {to});")) }
 }
 
+fn layer_to_comp_time(start_time: f64, stretch: f64, seconds: f64) -> f64 {
+    start_time + seconds * stretch / 100.0
+}
+
 /// Keyframes that are all added at once.
 struct Adding {
     stream: StreamRef,
+    node: Option<u32>,
+    kind: i64,
+    start_time: f64,
+    stretch: f64,
     /// The times of the comp there are keyframes at, those to come among them.
     times: Vec<f64>,
     /// When, and what as a script has it: nothing yet.
@@ -717,20 +776,33 @@ fn adding<T>(h: Many, f: impl FnOnce(&mut Adding) -> Result<T, E>) -> Result<T, 
 /// AEGP_StartAddKeyframes.
 unsafe extern "C" fn start(h: Stream, out: *mut Many) -> E {
     // SAFETY: the plug-in's handle and out value.
-    let (Some(s), Some(out)) = (unsafe { (streams::stream(h), fresh(out)) }) else {
+    let (Some(s), node, Some(out)) = (
+        unsafe { streams::stream(h) },
+        unsafe { streams::node(h) },
+        unsafe { fresh(out) },
+    ) else {
         return bad();
     };
-    let body =
-        "var t = []; for (var i = 1; i <= p.numKeys; i++) t.push(p.keyTime(i)); return j(t);";
-    let times = match change(Some(s), body).and_then(|t| json::<Vec<f64>>(&t)) {
-        Ok(times) => times,
+    let kind = match kind_of(h, s) {
+        Ok(k) => k,
         Err(e) => return e,
     };
+    let body = "var t = []; for (var i = 1; i <= p.numKeys; i++) t.push(p.keyTime(i)); \
+                return j([l.startTime, l.stretch, t]);";
+    let (start_time, stretch, times): (f64, f64, Vec<f64>) =
+        match change(Some(s), body).and_then(|t| json(&t)) {
+            Ok(data) => data,
+            Err(e) => return e,
+        };
     // (Any place of its own is a handle.)
     let made = Box::into_raw(Box::new(0u8)) as usize;
     let mut all = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
     let one = Adding {
         stream: s,
+        node,
+        kind,
+        start_time,
+        stretch,
         times,
         new: Vec::new(),
     };
@@ -754,10 +826,7 @@ unsafe extern "C" fn add(
         let seconds = f64::from(t.value) / f64::from(t.scale.max(1));
         let seconds = match in_comp(mode) {
             true => seconds,
-            false => on(a.stream, &format!("return String({});", at_time(mode, t)))?
-                .trim()
-                .parse()
-                .map_err(|_| bad())?,
+            false => layer_to_comp_time(a.start_time, a.stretch, seconds),
         };
         let place = a.times.partition_point(|at| *at < seconds - 1e-4);
         if a.times
@@ -787,9 +856,8 @@ unsafe extern "C" fn set_added<const OLD: bool>(h: Many, at: ae::A_long, v: *con
         return bad();
     };
     let set = adding(h, |a| {
-        let kind = kind(a.stream)?;
         // SAFETY: a value of that stream.
-        let value = unsafe { literal(kind, &v.val, OLD) }.ok_or_else(bad)?;
+        let value = unsafe { literal(a.kind, &v.val, OLD) }.ok_or_else(bad)?;
         let when = usize::try_from(at).ok().and_then(|i| a.times.get(i));
         let when = *when.ok_or_else(bad)?;
         let mut new = a.new.iter_mut();
@@ -818,7 +886,7 @@ unsafe extern "C" fn end(really: ae::A_Boolean, h: Many) -> E {
             format!("p.setValueAtTime({t}, {});", within(&v))
         })
         .collect();
-    done(change(Some(a.stream), &all.concat()))
+    done(change_keys(a.stream, a.node, &all.concat()))
 }
 
 /// The functions of the Keyframe suite that are here.
@@ -862,4 +930,277 @@ pub(super) fn given(version: i32) -> Vec<(&'static str, Stub)> {
         ],
     });
     fns
+}
+
+#[cfg(test)]
+mod tests {
+    use after_effects_sys as ae;
+    use bae_aex_host::ipc::{CompInfo, MaskPath, Scene, SceneMask, StreamGroup, StreamKind};
+
+    use super::super::dynamic::tests::{layer, node};
+    use super::super::{idle, with_idle};
+    use super::*;
+
+    fn mask_scene() -> Scene {
+        let mut path = bae_aex_host::ipc::StreamNode {
+            kind: StreamKind::Path,
+            value: [0.0; 4],
+            ..node("ADBE Mask Shape", StreamGroup::Leaf, Vec::new())
+        };
+        path.path = Some(MaskPath {
+            id: 1,
+            name: String::new(),
+            closed: true,
+            inverted: false,
+            mode: 1,
+            vertices: vec![[10.0, 20.0, 0.0, 0.0, 0.0, 0.0]],
+            opacity: 100.0,
+            feather: [0.0; 2],
+            expansion: 0.0,
+            linear_falloff: false,
+            feathers: Vec::new(),
+        });
+        let opacity = bae_aex_host::ipc::StreamNode {
+            kind: StreamKind::OneD,
+            value: [100.0, 0.0, 0.0, 0.0],
+            ..node("ADBE Mask Opacity", StreamGroup::Leaf, Vec::new())
+        };
+        let mask = node("ADBE Mask Atom", StreamGroup::Named, vec![path, opacity]);
+        let parade = node("ADBE Mask Parade", StreamGroup::Indexed, vec![mask]);
+        let root = node("ADBE AV Layer", StreamGroup::Named, vec![parade]);
+        Scene {
+            comp: CompInfo {
+                id: 9,
+                width: 100,
+                height: 100,
+                pixel_aspect: 1.0,
+                frame_rate: [25, 1],
+                duration: 10.0,
+                ..CompInfo::default()
+            },
+            time: 0.0,
+            layers: vec![layer(77, Some(root))],
+            masks: vec![(
+                77,
+                vec![SceneMask {
+                    name: "Mask 1".into(),
+                    mode: 1,
+                    ..Default::default()
+                }],
+            )],
+        }
+    }
+
+    #[test]
+    fn layer_to_comp_time_matches_extendscript_math() {
+        assert_eq!(layer_to_comp_time(2.0, 100.0, 1.5), 3.5);
+        assert_eq!(layer_to_comp_time(2.0, 50.0, 3.0), 3.5);
+        assert_eq!(layer_to_comp_time(2.0, -100.0, 1.5), 0.5);
+        assert_eq!(layer_to_comp_time(2.0, 0.0, 5.0), 2.0);
+        assert_eq!(layer_to_comp_time(0.0, 100.0, 4.25), 4.25);
+    }
+
+    #[test]
+    fn mask_insert_and_set_reuse_cached_type_and_tree_without_reloading_scene() {
+        let scene_calls = std::cell::Cell::new(0usize);
+        let stamp = std::cell::Cell::new(100u64);
+        let mut script = |source: &str| {
+            if source.contains(super::super::scene::ASKS) {
+                scene_calls.set(scene_calls.get() + 1);
+                return Ok(serde_json::to_string(&mask_scene()).unwrap());
+            }
+            if source.contains("instanceof CameraLayer") {
+                return Ok(
+                    "[77,9,1,0,0,10,100,false,false,100,100,\"av\",0,25,[0,0,0],true,false,false,false,false,false,4212,1]"
+                        .into(),
+                );
+            }
+            if source.contains("nearestKeyIndex") {
+                stamp.set(stamp.get() + 1);
+                super::super::script::set_idle_stamp(stamp.get());
+                return Ok("0".into());
+            }
+            if source.contains("setValueAtKey") {
+                stamp.set(stamp.get() + 1);
+                super::super::script::set_idle_stamp(stamp.get());
+                return Ok(String::new());
+            }
+            Ok(String::new())
+        };
+        let _one = crate::host::ONE_CALL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mask_suite =
+            super::super::masks::mask_suite(ae::kAEGPMaskSuiteVersion6 as i32).unwrap();
+        let stream_suite =
+            super::super::streams::suite(ae::kAEGPStreamSuiteVersion5 as i32).unwrap();
+        // SAFETY: suite pointers match requested versions; all out pointers are locals.
+        let mask_suite = unsafe { &*mask_suite.cast::<ae::AEGP_MaskSuite6>() };
+        // SAFETY: `stream_suite` matches `kAEGPStreamSuiteVersion5`.
+        let stream_suite = unsafe { &*stream_suite.cast::<ae::AEGP_StreamSuite5>() };
+        let mut key_value = 0.0f64;
+        // SAFETY: suite functions are called inside `with_idle` using handles returned by them.
+        with_idle(None, stamp.get(), &mut script, || unsafe {
+            let layer = idle::layer_handle(None, "app.project.layerByID(77)").unwrap();
+            let mut mask = std::ptr::null_mut();
+            assert_eq!(
+                mask_suite.AEGP_GetLayerMaskByIndex.unwrap()(layer, 0, &mut mask),
+                ok()
+            );
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(
+                stream_suite.AEGP_GetNewMaskStream.unwrap()(
+                    0,
+                    mask,
+                    ae::AEGP_MaskStream_OPACITY as ae::AEGP_MaskStream,
+                    &mut stream
+                ),
+                ok()
+            );
+            assert_eq!(
+                streams::cached_type(stream),
+                Some(ae::AEGP_StreamType_OneD as ae::AEGP_StreamType)
+            );
+            let before_loops = scene_calls.get();
+            let comp_mode = ae::AEGP_LTimeMode_CompTime as ae::AEGP_LTimeMode;
+            for frame in 0..3 {
+                let t = ae::A_Time {
+                    value: frame,
+                    scale: 25,
+                };
+                let mut idx = -1;
+                assert_eq!(insert(stream, comp_mode, &t, &mut idx), ok());
+                assert_eq!(idx, 0);
+                key_value = 50.0 + f64::from(frame);
+                let val = Value {
+                    streamH: stream,
+                    val: ae::AEGP_StreamVal2 { one_d: key_value },
+                };
+                assert_eq!(set_value::<false>(stream, idx, &val), ok());
+            }
+            assert_eq!(
+                scene_calls.get(),
+                before_loops,
+                "insert/set_value must not reload __scene on each keyframe"
+            );
+            // External script stamp bump (without note_key_mutation) still reloads __scene.
+            stamp.set(stamp.get() + 10);
+            super::super::script::set_idle_stamp(stamp.get());
+            assert!(streams::stream(stream).is_some());
+            assert_eq!(scene_calls.get(), before_loops + 1);
+            assert_eq!(stream_suite.AEGP_DisposeStream.unwrap()(stream), ok());
+            assert_eq!(mask_suite.AEGP_DisposeMask.unwrap()(mask), ok());
+        });
+        assert_eq!(key_value, 52.0);
+    }
+
+    #[test]
+    fn start_add_set_end_computes_layer_time_without_per_key_ipc() {
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let mut script = |source: &str| {
+            calls.borrow_mut().push(source.to_owned());
+            if source.contains(super::super::scene::ASKS) {
+                return Ok(serde_json::to_string(&mask_scene()).unwrap());
+            }
+            if source.contains("instanceof CameraLayer") {
+                return Ok(
+                    "[77,9,1,2,0,10,50,false,false,100,100,\"av\",0,25,[0,0,0],true,false,false,false,false,false,4212,1]"
+                        .into(),
+                );
+            }
+            if source.contains("l.startTime, l.stretch") {
+                return Ok("[2.0, 50.0, [1.0, 5.0]]".into());
+            }
+            Ok(String::new())
+        };
+        let _one = crate::host::ONE_CALL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mask_suite =
+            super::super::masks::mask_suite(ae::kAEGPMaskSuiteVersion6 as i32).unwrap();
+        let stream_suite =
+            super::super::streams::suite(ae::kAEGPStreamSuiteVersion5 as i32).unwrap();
+        // SAFETY: `mask_suite` matches `kAEGPMaskSuiteVersion6`.
+        let mask_suite = unsafe { &*mask_suite.cast::<ae::AEGP_MaskSuite6>() };
+        // SAFETY: `stream_suite` matches `kAEGPStreamSuiteVersion5`.
+        let stream_suite = unsafe { &*stream_suite.cast::<ae::AEGP_StreamSuite5>() };
+        // SAFETY: suite functions are called inside `with_idle` using handles returned by them.
+        with_idle(None, 200, &mut script, || unsafe {
+            let layer = idle::layer_handle(None, "app.project.layerByID(77)").unwrap();
+            let mut mask = std::ptr::null_mut();
+            assert_eq!(
+                mask_suite.AEGP_GetLayerMaskByIndex.unwrap()(layer, 0, &mut mask),
+                ok()
+            );
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(
+                stream_suite.AEGP_GetNewMaskStream.unwrap()(
+                    0,
+                    mask,
+                    ae::AEGP_MaskStream_OPACITY as ae::AEGP_MaskStream,
+                    &mut stream
+                ),
+                ok()
+            );
+            let mut many = std::ptr::null_mut();
+            assert_eq!(start(stream, &mut many), ok());
+            let calls_after_start = calls.borrow().len();
+            let layer_mode = ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode;
+            let mut at0 = -1;
+            let mut at1 = -1;
+            // LayerTime 2s at startTime=2, stretch=50% -> comp 3s (between 1s and 5s -> index 1)
+            assert_eq!(
+                add(
+                    many,
+                    layer_mode,
+                    &ae::A_Time { value: 2, scale: 1 },
+                    &mut at0
+                ),
+                ok()
+            );
+            assert_eq!(at0, 1);
+            // LayerTime 8s -> comp 6s (after 5s -> index 3)
+            assert_eq!(
+                add(
+                    many,
+                    layer_mode,
+                    &ae::A_Time { value: 8, scale: 1 },
+                    &mut at1
+                ),
+                ok()
+            );
+            assert_eq!(at1, 3);
+            let v0 = Value {
+                streamH: stream,
+                val: ae::AEGP_StreamVal2 { one_d: 25.0 },
+            };
+            let v1 = Value {
+                streamH: stream,
+                val: ae::AEGP_StreamVal2 { one_d: 75.0 },
+            };
+            assert_eq!(set_added::<false>(many, at0, &v0), ok());
+            assert_eq!(set_added::<false>(many, at1, &v1), ok());
+            assert_eq!(
+                calls.borrow().len(),
+                calls_after_start,
+                "add and set_added must make zero script IPC calls"
+            );
+            assert_eq!(end(1, many), ok());
+            assert_eq!(calls.borrow().len(), calls_after_start + 1);
+            let end_script = calls.borrow().last().unwrap().clone();
+            assert!(end_script.contains("p.setValueAtTime(3,"), "{end_script}");
+            assert!(end_script.contains("p.setValueAtTime(6,"), "{end_script}");
+            assert_eq!(stream_suite.AEGP_DisposeStream.unwrap()(stream), ok());
+            assert_eq!(mask_suite.AEGP_DisposeMask.unwrap()(mask), ok());
+        });
+    }
+
+    #[test]
+    fn insertion_script_skips_num_keys_property_fetch() {
+        let s = StreamRef::Tree { layer: 1, index: 2 };
+        let body = insertion(s, "1.5");
+        assert!(!body.contains("p.numKeys"), "{body}");
+        assert!(body.contains("p.nearestKeyIndex(t)"), "{body}");
+        assert!(body.contains("p.keyTime(k)"), "{body}");
+    }
 }

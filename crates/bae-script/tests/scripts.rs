@@ -7029,3 +7029,170 @@ fn text_random_seeds_take_numeric_interpolation_and_keep_it_after_save() {
     .unwrap();
     assert_eq!(fx.ok(read), expected);
 }
+
+#[test]
+fn nearest_key_index_and_key_time_match_semantics_on_masks() {
+    let mut fx = Fx::new();
+    let out = fx.ok(r#"
+        var c = app.project.items.addComp("Nearest", 100, 100, 1, 10, 25);
+        var l = c.layers.addSolid([1, 0, 0], "S", 100, 100, 1);
+        var m = l.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+        var p = m.property("ADBE Mask Shape");
+        function err(f) { try { f(); return ""; } catch (e) { return e.message; } }
+        function shape(x) {
+            var s = new Shape();
+            s.vertices = [[x, 0], [x + 10, 0], [x + 10, 10]];
+            s.closed = true;
+            return s;
+        }
+        var emptyErr = err(function () { p.nearestKeyIndex(0); });
+        p.setValuesAtTimes([0, 2, 4], [shape(0), shape(20), shape(40)]);
+        var ties = [
+            p.nearestKeyIndex(-1),
+            p.nearestKeyIndex(0),
+            p.nearestKeyIndex(0.9),
+            p.nearestKeyIndex(1.0),
+            p.nearestKeyIndex(1.1),
+            p.nearestKeyIndex(3.0),
+            p.nearestKeyIndex(9.0),
+            p.nearestKeyIndex(NaN),
+            p.nearestKeyIndex(Infinity)
+        ];
+        var times = [p.keyTime(1), p.keyTime(2), p.keyTime(3)];
+        var oob = [err(function () { p.keyTime(0); }), err(function () { p.keyTime(4); }), err(function () { p.keyTime(1.5); })];
+        // Reversed layer (negative stretch): ties still pick the earlier key in key-time order.
+        var l2 = c.layers.addSolid([0, 1, 0], "Rev", 100, 100, 1);
+        l2.stretch = -100;
+        var p2 = l2.property("ADBE Transform Group").property("ADBE Opacity");
+        p2.setValuesAtTimes([2, 4], [10, 90]);
+        var rev = [p2.nearestKeyIndex(3.0), p2.keyTime(1), p2.keyTime(2)];
+        ({ emptyErr: emptyErr, ties: ties, times: times, oob: oob, rev: rev })
+    "#);
+    assert_eq!(
+        out["emptyErr"],
+        json!(
+            "After Effects error: Can not operations on keys for this property because it has no keyframes."
+        )
+    );
+    assert_eq!(out["ties"], norm(json!([1, 1, 1, 1, 2, 2, 3, 0, 0])));
+    assert_eq!(out["times"], norm(json!([0, 2, 4])));
+    assert!(
+        out["oob"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| s.contains("out of range"))),
+        "{}",
+        out["oob"]
+    );
+    assert_eq!(out["rev"], norm(json!([1, 4, 2])));
+}
+
+#[test]
+fn set_values_at_times_batches_mask_shapes_and_preserves_prefix_on_error() {
+    let mut fx = Fx::new();
+    let out = fx.ok(r#"
+        var c = app.project.items.addComp("Batch", 100, 100, 1, 20, 30);
+        var l = c.layers.addSolid([1, 0, 0], "S", 100, 100, 1);
+        var m = l.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+        var p = m.property("ADBE Mask Shape");
+        function shape(x) {
+            var s = new Shape();
+            s.vertices = [[x, 0], [x + 10, 0], [x + 10, 10], [x, 10]];
+            s.inTangents = [[0, 0], [0, 0], [0, 0], [0, 0]];
+            s.outTangents = [[0, 0], [0, 0], [0, 0], [0, 0]];
+            s.closed = true;
+            return s;
+        }
+        function err(f) { try { f(); return ""; } catch (e) { return e.message; } }
+        p.setValuesAtTimes([], []);
+        var afterEmpty = p.numKeys;
+        var ts = [], vs = [];
+        for (var i = 0; i < 300; i++) { ts.push(i / 30); vs.push(shape(i)); }
+        p.setValuesAtTimes(ts, vs);
+        var lenErr = err(function () { p.setValuesAtTimes([1, 2], [shape(0)]); });
+        var m2 = l.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+        var p2 = m2.property("ADBE Mask Shape");
+        var badErr = err(function () { p2.setValuesAtTimes([0, 1, 2], [shape(5), {}, shape(15)]); });
+        var op = l.opacity;
+        op.setValuesAtTimes([1], [42]);
+        ({
+            afterEmpty: afterEmpty,
+            count: p.numKeys,
+            firstX: p.keyValue(1).vertices[0][0],
+            midX: p.keyValue(257).vertices[0][0],
+            lastX: p.keyValue(300).vertices[0][0],
+            nearestMid: p.nearestKeyIndex(256 / 30),
+            midTime: p.keyTime(257),
+            lenErr: lenErr,
+            badErr: badErr,
+            p2Count: p2.numKeys,
+            p2FirstX: p2.keyValue(1).vertices[0][0],
+            opCount: op.numKeys,
+            opVal: op.keyValue(1)
+        })
+    "#);
+    assert_eq!(out["afterEmpty"], norm(json!(0)));
+    assert_eq!(out["count"], norm(json!(300)));
+    assert_eq!(out["firstX"], norm(json!(0)));
+    assert_eq!(out["midX"], norm(json!(256)));
+    assert_eq!(out["lastX"], norm(json!(299)));
+    assert_eq!(out["nearestMid"], norm(json!(257)));
+    assert!((out["midTime"].as_f64().unwrap() - 256.0 / 30.0).abs() < 1e-6);
+    assert!(
+        out["lenErr"]
+            .as_str()
+            .unwrap()
+            .contains("Value array does not have 2 elements."),
+        "{}",
+        out["lenErr"]
+    );
+    assert!(
+        out["badErr"]
+            .as_str()
+            .unwrap()
+            .contains("Object is not of the correct type."),
+        "{}",
+        out["badErr"]
+    );
+    assert_eq!(out["p2Count"], norm(json!(1)));
+    assert_eq!(out["p2FirstX"], norm(json!(5)));
+    assert_eq!(out["opCount"], norm(json!(1)));
+    assert_eq!(out["opVal"], norm(json!(42)));
+}
+
+#[test]
+fn key_time_zero_caches_without_overflow_and_set_values_preserves_text_styles() {
+    let mut fx = Fx::new();
+    let out = fx.ok(r#"
+        var c = app.project.items.addComp("Regress", 100, 100, 1, 10, 25);
+        var l = c.layers.addSolid([1, 0, 0], "S", 100, 100, 1);
+        var op = l.opacity;
+        var ts = [], vs = [];
+        for (var i = 0; i < 10; i++) { ts.push(i); vs.push(i * 10); }
+        op.setValuesAtTimes(ts, vs);
+        // Repeated reads of keyTime(1) === 0 must hit cache rather than treating 0 as missing
+        // and doubling list.next until count overflows to Infinity (which throws RangeError).
+        var zeroSum = 0;
+        for (var r = 0; r < 1100; r++) zeroSum += op.keyTime(1);
+
+        var t = c.layers.addText("Initial");
+        var st = t.text.sourceText;
+        var d0 = st.value; d0.text = "A"; d0.fontSize = 20;
+        var d2 = st.value; d2.text = "B"; d2.fontSize = 60;
+        st.setValuesAtTimes([0, 2], [d0, d2]);
+        st.setValuesAtTimes([0, 2], ["Hello", "World"]);
+        ({
+            zeroSum: zeroSum,
+            t0: st.keyValue(1).text,
+            s0: st.keyValue(1).fontSize,
+            t2: st.keyValue(2).text,
+            s2: st.keyValue(2).fontSize
+        })
+    "#);
+    assert_eq!(out["zeroSum"], norm(json!(0)));
+    assert_eq!(out["t0"], json!("Hello"));
+    assert_eq!(out["s0"], norm(json!(20)));
+    assert_eq!(out["t2"], json!("World"));
+    assert_eq!(out["s2"], norm(json!(60)));
+}

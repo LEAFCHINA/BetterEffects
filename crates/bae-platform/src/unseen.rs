@@ -13,21 +13,31 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
-    GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, HWND, LPARAM, RECT, SetHandleInformation,
+    CloseHandle, FILETIME, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, RECT, SetHandleInformation,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CreateDesktopW, EnumDesktopWindows, SetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
+    InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DispatchMessageW, EnumChildWindows, GetClassNameW,
-    GetMessageW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG,
-    SetForegroundWindow, WS_OVERLAPPEDWINDOW,
+    GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, MSG, SetForegroundWindow, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -111,6 +121,47 @@ pub struct Started {
     pub unseen: bool,
 }
 
+/// Binds `process` and any child processes it spawns to a job closed with the returned handle.
+/// Returns `None` if Windows refuses to create, configure, or assign the job.
+fn create_kill_on_close_job(process: HANDLE) -> Option<OwnedHandle> {
+    // SAFETY: `CreateJobObjectW` returns null on failure; `SetInformationJobObject` receives the
+    // exact struct type and size for `JobObjectExtendedLimitInformation`.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job.is_null() {
+            tracing::warn!(
+                "could not create job object: {}",
+                io::Error::last_os_error()
+            );
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            tracing::warn!(
+                "could not configure job object: {}",
+                io::Error::last_os_error()
+            );
+            return None;
+        }
+        if AssignProcessToJobObject(job.as_raw_handle(), process) == 0 {
+            tracing::warn!(
+                "could not assign unseen process to job object: {}",
+                io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(job)
+    }
+}
+
 /// Starts `program`, without a console and with the variables `set` besides BAE's own, on the
 /// desktop nobody sees if it is to be `unseen`.
 pub fn start(program: &Path, set: &[(&str, &str)], unseen: bool) -> io::Result<Started> {
@@ -168,13 +219,17 @@ pub fn start(program: &Path, set: &[(&str, &str)], unseen: bool) -> io::Result<S
         }
         start.lpAttributeList = list;
         let mut it: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = CREATE_NO_WINDOW
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT
+            | if unseen { CREATE_SUSPENDED } else { 0 };
         let started = CreateProcessW(
             null(),
             line.as_mut_ptr(),
             null(),
             null(),
             1,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            flags,
             set.as_ref().map_or(null(), |s| s.as_ptr().cast()),
             null(),
             (&raw const start).cast(),
@@ -185,9 +240,23 @@ pub fn start(program: &Path, set: &[(&str, &str)], unseen: bool) -> io::Result<S
         if started == 0 {
             return Err(why);
         }
-        drop(OwnedHandle::from_raw_handle(it.hThread));
+        let process = OwnedHandle::from_raw_handle(it.hProcess);
+        let thread = OwnedHandle::from_raw_handle(it.hThread);
+        let job = unseen
+            .then(|| create_kill_on_close_job(process.as_raw_handle()))
+            .flatten();
+        if unseen {
+            // Always resume even if job assignment failed.
+            let resumed = ResumeThread(thread.as_raw_handle());
+            if resumed == u32::MAX {
+                let why = io::Error::last_os_error();
+                let _ = TerminateProcess(process.as_raw_handle(), 1);
+                return Err(why);
+            }
+        }
+        drop(thread);
         Ok(Started {
-            process: Helper::new(OwnedHandle::from_raw_handle(it.hProcess), it.dwProcessId),
+            process: Helper::new(process, job, it.dwProcessId),
             stdin: OwnedHandle::from(stdin).into(),
             stdout: OwnedHandle::from(stdout).into(),
             stderr: OwnedHandle::from(stderr).into(),
@@ -215,13 +284,13 @@ fn environment(set: &[(&str, &str)]) -> Vec<u16> {
     all
 }
 
-/// The largest window the process `pid` has open, on the desktop nobody sees (`unseen`) or
-/// on the user's, besides those of `but` ([`Window::id`]).
-pub fn window_of(pid: u32, unseen: bool, but: &[usize]) -> Option<Window> {
+/// The largest window owned by any process in `pids`, on the desktop nobody sees (`unseen`) or
+/// on the user's, besides those of `but` ([`Window::id`]), returning `(owner_pid, window)`.
+fn window_in_pids(pids: &[u32], unseen: bool, but: &[usize]) -> Option<(u32, Window)> {
     struct Search<'a> {
-        pid: u32,
+        pids: &'a [u32],
         but: &'a [usize],
-        found: Option<(i64, HWND)>,
+        found: Option<(i64, u32, HWND)>,
     }
     unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
         // SAFETY: the search below; a window the system just named.
@@ -229,14 +298,14 @@ pub fn window_of(pid: u32, unseen: bool, but: &[usize]) -> Option<Window> {
             let search = &mut *(search as *mut Search<'_>);
             let (mut pid, mut place): (u32, RECT) = (0, std::mem::zeroed());
             GetWindowThreadProcessId(window, &mut pid);
-            if pid == search.pid
+            if search.pids.contains(&pid)
                 && !search.but.contains(&(window as usize))
                 && IsWindowVisible(window) != 0
                 && GetWindowRect(window, &mut place) != 0
             {
                 let (width, height) = (place.right - place.left, place.bottom - place.top);
                 let area = i64::from(width) * i64::from(height);
-                if area > search.found.map_or(LEAST, |(area, _)| area) {
+                if area > search.found.map_or(LEAST, |(area, _, _)| area) {
                     // The input indicator can outlive an editor in its process.
                     // It must never become the target of a return-to-editor click.
                     let mut class = [0_u16; 64];
@@ -253,7 +322,7 @@ pub fn window_of(pid: u32, unseen: bool, but: &[usize]) -> Option<Window> {
                     {
                         return 1;
                     }
-                    search.found = Some((area, window));
+                    search.found = Some((area, pid, window));
                 }
             }
         }
@@ -264,22 +333,107 @@ pub fn window_of(pid: u32, unseen: bool, but: &[usize]) -> Option<Window> {
         false => null_mut(),
     };
     let mut search = Search {
-        pid,
+        pids,
         but,
         found: None,
     };
     // SAFETY: the callback gets the search, which outlives the call.
     unsafe { EnumDesktopWindows(desktop, Some(look), (&raw mut search) as LPARAM) };
-    let (_, window) = search.found?;
+    let (_, owner_pid, window) = search.found?;
     let mut class = [0_u16; 16];
     // SAFETY: writes at most the length of `class`.
     let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
-    Some(Window {
-        id: window as usize,
-        says: says(window),
-        // The class of every message box.
-        asks: String::from_utf16_lossy(&class[..length.max(0) as usize]) == "#32770",
-    })
+    Some((
+        owner_pid,
+        Window {
+            id: window as usize,
+            says: says(window),
+            // The class of every message box.
+            asks: String::from_utf16_lossy(&class[..length.max(0) as usize]) == "#32770",
+        },
+    ))
+}
+
+fn process_creation_time(pid: u32) -> Option<u64> {
+    // SAFETY: opens a read-only handle and closes it on every path.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        (ok != 0)
+            .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+}
+
+fn process_tree(root: u32) -> Vec<u32> {
+    if root == 0 {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    // SAFETY: snapshot handle is checked against `INVALID_HANDLE_VALUE` and always closed.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return vec![root];
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut has_entry = Process32FirstW(snapshot, &mut entry);
+        while has_entry != 0 {
+            if entry.th32ProcessID != 0 {
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            has_entry = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    let mut tree = vec![root];
+    let mut visited = std::collections::HashSet::from([root]);
+    let mut times = std::collections::HashMap::new();
+    let mut time_of = |pid: u32| -> Option<u64> {
+        *times
+            .entry(pid)
+            .or_insert_with(|| process_creation_time(pid))
+    };
+    let mut cursor = 0;
+    while cursor < tree.len() {
+        let parent = tree[cursor];
+        cursor += 1;
+        let parent_time = time_of(parent);
+        for &(child, child_parent) in &entries {
+            if child_parent != parent || visited.contains(&child) {
+                continue;
+            }
+            // Skip unrelated older processes that happen to match a recycled parent PID.
+            if let (Some(pt), Some(ct)) = (parent_time, time_of(child))
+                && ct < pt
+            {
+                continue;
+            }
+            visited.insert(child);
+            tree.push(child);
+        }
+    }
+    tree
+}
+
+/// The largest window the process `pid` has open, on the desktop nobody sees (`unseen`) or
+/// on the user's, besides those of `but` ([`Window::id`]).
+pub fn window_of(pid: u32, unseen: bool, but: &[usize]) -> Option<Window> {
+    window_in_pids(&[pid], unseen, but).map(|(_, window)| window)
+}
+
+/// The largest window owned by `pid` or any descendant process it spawned, returning
+/// `(owner_pid, window)`.
+pub fn window_of_tree(pid: u32, unseen: bool, but: &[usize]) -> Option<(u32, Window)> {
+    window_in_pids(&process_tree(pid), unseen, but)
 }
 
 /// Smaller ones, in pixels, are nothing to answer (some programs keep one of a pixel).
@@ -317,9 +471,23 @@ fn says(window: HWND) -> String {
 
 /// Whether `window` is the one in front.
 pub fn is_in_front(window: usize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: gives a window or null.
     unsafe { GetForegroundWindow() as usize == window }
+}
+
+/// The owning process id and HWND of the current foreground window, if any.
+pub fn foreground_owner() -> Option<(u32, usize)> {
+    // SAFETY: `GetForegroundWindow` returns null or a window handle; `GetWindowThreadProcessId`
+    // writes the owning process id.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        Some((pid, hwnd as usize))
+    }
 }
 
 /// Puts `window` of the process `pid`, on the user's desktop, before BAE's, which has to be
@@ -427,5 +595,105 @@ mod tests {
         it.process.kill().unwrap();
         it.process.wait().unwrap();
         assert_eq!(window_of(it.process.id(), true, &[]), None);
+    }
+
+    #[test]
+    fn unseen_process_job_cleans_up_spawned_child_tree() {
+        use std::io::{BufRead, BufReader};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let spawn_child = |via_kill: bool| {
+            let mut it = start(&powershell(), &[], true).unwrap();
+            let ask = format!(
+                "$p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru\r\n\
+                 Write-Output \"CHILD_PID=$($p.Id)\"\r\n\
+                 Start-Sleep -Seconds 60\r\n",
+                powershell().display()
+            );
+            it.stdin.write_all(ask.as_bytes()).unwrap();
+            let mut reader = BufReader::new(it.stdout);
+            let child_pid = loop {
+                let mut line = Vec::new();
+                let read = reader.read_until(b'\n', &mut line).unwrap();
+                assert!(read > 0, "powershell exited before printing CHILD_PID");
+                let text = String::from_utf8_lossy(&line);
+                if let Some(pid) = text.trim().strip_prefix("CHILD_PID=") {
+                    break pid.parse::<u32>().unwrap();
+                }
+            };
+            // SAFETY: open only to wait for termination; closed before returning.
+            let child_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, child_pid) };
+            assert!(
+                !child_handle.is_null(),
+                "grandchild {child_pid} not running"
+            );
+            if via_kill {
+                it.process.kill().unwrap();
+                it.process.wait().unwrap();
+            } else {
+                drop(it.process);
+            }
+            // SAFETY: `child_handle` is a valid synchronization handle.
+            let wait = unsafe { WaitForSingleObject(child_handle, 5_000) };
+            // SAFETY: closes the handle acquired above.
+            unsafe { CloseHandle(child_handle) };
+            assert_eq!(
+                wait, WAIT_OBJECT_0,
+                "grandchild {child_pid} survived (via_kill={via_kill})"
+            );
+        };
+
+        spawn_child(true);
+        spawn_child(false);
+    }
+
+    #[test]
+    fn process_tree_handles_missing_and_zero_pids() {
+        assert!(process_tree(0).is_empty());
+        assert_eq!(process_tree(u32::MAX), vec![u32::MAX]);
+    }
+
+    #[test]
+    fn window_of_tree_finds_grandchild_window_on_unseen_desktop() {
+        use std::io::{BufRead, BufReader};
+
+        let mut it = start(&powershell(), &[], true).unwrap();
+        let ask = format!(
+            "$cmd = \"Add-Type -A PresentationFramework; [Windows.MessageBox]::Show('From grandchild', 'Tree test')\"\r\n\
+             $p = Start-Process -FilePath '{}' -ArgumentList '-NoProfile','-Sta','-Command',$cmd -PassThru\r\n\
+             Write-Output \"CHILD_PID=$($p.Id)\"\r\n\
+             Start-Sleep -Seconds 60\r\n",
+            powershell().display()
+        );
+        it.stdin.write_all(ask.as_bytes()).unwrap();
+        let mut reader = BufReader::new(it.stdout);
+        let child_pid = loop {
+            let mut line = Vec::new();
+            let read = reader.read_until(b'\n', &mut line).unwrap();
+            assert!(read > 0, "powershell exited before printing CHILD_PID");
+            let text = String::from_utf8_lossy(&line);
+            if let Some(pid) = text.trim().strip_prefix("CHILD_PID=") {
+                break pid.parse::<u32>().unwrap();
+            }
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (owner_pid, found) = loop {
+            if let Some(found) = window_of_tree(it.process.id(), true, &[]) {
+                break found;
+            }
+            assert!(std::time::Instant::now() < end, "no grandchild window");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert_eq!(owner_pid, child_pid);
+        assert_ne!(owner_pid, it.process.id());
+        assert!(found.asks, "{found:?}");
+        assert_eq!(found.says, "Tree test: From grandchild");
+        assert_eq!(window_of(it.process.id(), true, &[]), None);
+        it.process.kill().unwrap();
+        it.process.wait().unwrap();
+        assert_eq!(window_of_tree(it.process.id(), true, &[]), None);
     }
 }

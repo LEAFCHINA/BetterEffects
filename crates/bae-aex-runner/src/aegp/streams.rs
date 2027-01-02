@@ -56,21 +56,50 @@ enum Held {
     /// The caller can still dispose of it, but the slot has moved or vanished.
     Stale,
     /// A property of a layer while no frame is drawn, wherever it is in the layer's tree by
-    /// then ([`scene::node`]).
-    Node(u32),
+    /// then ([`scene::node`]), with its cached stream type (invariant across keyframe edits).
+    Node(u32, Option<ae::AEGP_StreamType>),
 }
 
 pub(super) fn new_stream(s: StreamRef) -> ae::AEGP_StreamRefH {
-    let node = match s {
-        StreamRef::Tree { layer, index } => scene::node(layer, index),
-        _ => None,
+    let held = match s {
+        StreamRef::Tree { layer, index } => match scene::node(layer, index) {
+            Some(node) => {
+                // SAFETY: called while the plug-in runs a command or an idle hook;
+                // `scene::node` just populated `frame_of(layer)`.
+                let kind = unsafe { scene::frame_of(layer) }.and_then(|f| stream_type_of(f, s));
+                Held::Node(node, kind)
+            }
+            None => Held::Is(s),
+        },
+        _ => Held::Is(s),
     };
-    let held = node.map_or(Held::Is(s), Held::Node);
     let h: ae::AEGP_StreamRefH = Box::into_raw(Box::new(held)).cast();
     LIVE.lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(h as usize);
     h
+}
+
+pub(super) fn cached_type(h: ae::AEGP_StreamRefH) -> Option<ae::AEGP_StreamType> {
+    match held(h)? {
+        Held::Node(_, kind) => kind,
+        Held::Is(_) | Held::Stale => None,
+    }
+}
+
+pub(super) fn cache_type(h: ae::AEGP_StreamRefH, kind: ae::AEGP_StreamType) {
+    if h.is_null() {
+        return;
+    }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&(h as usize)) {
+        return;
+    }
+    // SAFETY: `LIVE` owns the box and guards exclusive access while locked.
+    let entry = unsafe { &mut *std::ptr::with_exposed_provenance_mut::<Held>(h as usize) };
+    if let Held::Node(_, slot) = entry {
+        *slot = Some(kind);
+    }
 }
 
 fn held(h: ae::AEGP_StreamRefH) -> Option<Held> {
@@ -109,7 +138,7 @@ pub(super) unsafe fn stream(h: ae::AEGP_StreamRefH) -> Option<StreamRef> {
     match held(h)? {
         Held::Stale => None,
         Held::Is(s) => Some(s),
-        Held::Node(node) => {
+        Held::Node(node, _) => {
             let (layer, index) = scene::found(node)?;
             Some(StreamRef::Tree { layer, index })
         }
@@ -122,7 +151,7 @@ pub(super) unsafe fn stream(h: ae::AEGP_StreamRefH) -> Option<StreamRef> {
 /// As [`stream`].
 pub(super) unsafe fn node(h: ae::AEGP_StreamRefH) -> Option<u32> {
     match held(h)? {
-        Held::Node(node) => Some(node),
+        Held::Node(node, _) => Some(node),
         Held::Is(_) | Held::Stale => None,
     }
 }
@@ -1241,7 +1270,7 @@ unsafe extern "C" fn dispose_stream(h: ae::AEGP_StreamRefH) -> ae::A_Err {
     }
     drop(live);
     // SAFETY: a live handle is a box from `new_stream`, disposed of once.
-    if let Held::Node(node) = *unsafe { Box::from_raw(h.cast::<Held>()) } {
+    if let Held::Node(node, _) = *unsafe { Box::from_raw(h.cast::<Held>()) } {
         scene::release(node);
     }
     ok()
@@ -2058,7 +2087,7 @@ unsafe extern "C" fn set_stream_value<const OLD: bool>(
     {
         // SAFETY: a value of that stream; called in a command or idle hook.
         return unsafe {
-            match super::keys_idle::literal_of(s, &v.val, OLD) {
+            match super::keys_idle::literal_of_handle(h, s, &v.val, OLD) {
                 Some(value) => {
                     let value = super::keys_idle::within(&value);
                     change(s, &format!("p.setValue({value});"))

@@ -290,6 +290,31 @@ impl Chunks {
         Ok(())
     }
 
+    /// An empty custom-data parameter (`tdbs` + empty `LIST aRbs` with zero `aRbp` chunks),
+    /// matching what AE writes for third-party arbitrary params without a default payload.
+    pub(super) fn custom_empty(&mut self, mn: &str, timing: Timing) {
+        let mut prop = Self::group("-_0_/-");
+        let mut info = [0; 124];
+        put(&mut info, 0, [0xdb, 0x99, 0, 1]);
+        info[5] = 7;
+        info[7] = 1;
+        info[9] = 6;
+        info[11] = 7;
+        word(&mut info, 12, timing.base);
+        double(&mut info, 16, 0.0001);
+        for at in [24, 32, 40, 48] {
+            double(&mut info, at, 1.);
+        }
+        info[57] = 1;
+        info[59] = 8;
+        info[79] = 1;
+        prop.leaf(b"tdb4", &info);
+        prop.number(b"cdat", 0);
+        self.match_name(mn);
+        self.list(b"tdbs", prop);
+        self.list(b"aRbs", Self::default());
+    }
+
     pub(super) fn named(t: &PrimTree) -> Self {
         let mut group = Self::group(name(t));
         if !flag(t, "enabled", true) {

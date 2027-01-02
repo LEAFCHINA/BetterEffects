@@ -1223,8 +1223,26 @@ fn serve() -> u8 {
         });
     }
     drop(turn);
+    let idle_reader = {
+        #[cfg(windows)]
+        {
+            input.try_clone().ok().and_then(IdleReader::new)
+        }
+        #[cfg(not(windows))]
+        {
+            ()
+        }
+    };
+    let _ = &idle_reader;
     loop {
-        let Ok(bytes) = read_message(&mut input) else {
+        #[cfg(windows)]
+        let message = match &idle_reader {
+            Some(reader) => reader.next_message(),
+            None => read_message(&mut input),
+        };
+        #[cfg(not(windows))]
+        let message = read_message(&mut input);
+        let Ok(bytes) = message else {
             return 0;
         };
         general::turn().works(true);
@@ -1349,6 +1367,8 @@ fn serve() -> u8 {
                 effect,
                 dialog,
             } => {
+                #[cfg(windows)]
+                drop(idle_reader);
                 let Ok(pipe) = output.try_clone() else {
                     return 1;
                 };
@@ -1386,6 +1406,8 @@ fn serve() -> u8 {
                 effect,
                 owner,
             } => {
+                #[cfg(windows)]
+                drop(idle_reader);
                 bae_aex_runner::stay::stay(&plugin, effect, owner, input, end);
             }
             // Scripts the idle hooks run go to BAE and back meanwhile.
@@ -1449,6 +1471,128 @@ fn serve_editor(comp: Option<CompInfo>, script: &mut bae_aex_runner::Script<'_>)
             }
         }
         std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// Reads one IPC request at a time on a helper thread so the main thread keeps pumping Win32
+/// messages while idle. Some plug-ins (such as Qt-based editors) leave hidden windows attached
+/// to BAE's input queue after returning to Effect Controls; blocking synchronously on stdin
+/// would mark those windows hung and stall BAE. Quiet `SEEN` runners stay alive instead of
+/// exiting after `serve_editor` because `QuietRunner` and `Editors` retain plug-in state for
+/// subsequent supervised parameter changes and custom UI events (for example mask creation).
+///
+/// The reader thread calls `read_message` only after `next_message` sends a trigger and parks
+/// again before `next_message` returns, so it never races with `turn`, `scripts_through`, or
+/// `frames_through` reading the same stdin pipe.
+#[cfg(windows)]
+struct IdleReader {
+    trigger: Option<std::sync::mpsc::Sender<()>>,
+    messages: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    event: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl IdleReader {
+    fn new(mut input: std::fs::File) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        // SAFETY: an unnamed auto-reset event initially unsignaled.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            return None;
+        }
+        let event_raw = event as usize;
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("bae-aex-idle-read".into())
+            .spawn(move || {
+                while trigger_rx.recv().is_ok() {
+                    let message = read_message(&mut input);
+                    let failed = message.is_err();
+                    let stopped = msg_tx.send(message).is_err();
+                    // SAFETY: `event_raw` remains open until `IdleReader::drop` joins this thread.
+                    unsafe { SetEvent(event_raw as _) };
+                    if failed || stopped {
+                        break;
+                    }
+                }
+            });
+        match thread {
+            Ok(thread) => Some(Self {
+                trigger: Some(trigger_tx),
+                messages: msg_rx,
+                event: event_raw,
+                thread: Some(thread),
+            }),
+            Err(_) => {
+                // SAFETY: thread did not start, so this handle is uniquely owned here.
+                unsafe { CloseHandle(event) };
+                None
+            }
+        }
+    }
+
+    fn next_message(&self) -> io::Result<Vec<u8>> {
+        use std::sync::mpsc::TryRecvError;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::INFINITE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+            PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+        };
+        let Some(trigger) = &self.trigger else {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        };
+        if trigger.send(()).is_err() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let event = self.event as HANDLE;
+        loop {
+            match self.messages.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            // SAFETY: read and dispatch only the calling thread's own messages.
+            // `WM_QUIT` belongs to a plug-in's loop; BAE's stdin EOF ends the runner.
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if message.message != WM_QUIT {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+            match self.messages.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            // SAFETY: one valid event handle owned by `self` until `Drop`.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(1, &event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IdleReader {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        drop(self.trigger.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // SAFETY: the reader thread has exited, so no other reference to `self.event` remains.
+        unsafe { CloseHandle(self.event as _) };
     }
 }
 
@@ -1673,5 +1817,98 @@ mod tests {
         corner_to_world(&mut placed);
         let m = placed.to_world.unwrap();
         assert_eq!((m[3][0], m[3][1]), (-256.0, -384.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_reader_pumps_win32_messages_reads_frame_and_ends_on_eof() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, PostMessageW,
+            RegisterClassW, WM_APP, WNDCLASSW,
+        };
+
+        const TEST_MSG: u32 = WM_APP + 7;
+        static HANDLED: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == TEST_MSG {
+                HANDLED.store(true, Ordering::Release);
+                return 0;
+            }
+            // SAFETY: delegates unhandled messages to Windows.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        HANDLED.store(false, Ordering::Release);
+        let class: Vec<u16> = "BaeIdleReaderTestWindow\0".encode_utf16().collect();
+        // SAFETY: registers a unique message-only window class on this thread and destroys the
+        // window before the test returns.
+        let hwnd = unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let hwnd_raw = hwnd as usize;
+
+        let (reader_pipe, mut writer_pipe) = io::pipe().unwrap();
+        let reader_file = std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader_pipe));
+        assert!(!reader_file.as_raw_handle().is_null());
+        let idle = IdleReader::new(reader_file).expect("create idle reader");
+
+        let poster = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: `hwnd_raw` stays alive until after `poster.join()`.
+            unsafe { PostMessageW(hwnd_raw as HWND, TEST_MSG, 0, 0) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !HANDLED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let payload = serde_json::json!({ "ping": 42 });
+            bae_ipc::write_message(&mut writer_pipe, &payload).unwrap();
+            drop(writer_pipe);
+        });
+
+        let got = idle.next_message().expect("read framed message");
+        assert!(
+            HANDLED.load(Ordering::Acquire),
+            "Win32 message was not pumped while idle"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&got).unwrap(),
+            serde_json::json!({ "ping": 42 })
+        );
+        assert!(
+            idle.next_message().is_err(),
+            "expected EOF after writer closed"
+        );
+        poster.join().unwrap();
+        // SAFETY: window belongs to this thread and is no longer referenced.
+        unsafe { DestroyWindow(hwnd) };
     }
 }

@@ -42,10 +42,13 @@ const POINT_3D: u8 = 18;
 
 // `PF_PUI_*`.
 const PUI_CONTROL: u32 = 1 << 1;
+const PUI_STD_CONTROL_ONLY: u32 = 1 << 2;
+const PUI_NO_ECW_UI: u32 = 1 << 3;
 const PUI_DISABLED: u32 = 1 << 5;
 const PUI_INVISIBLE: u32 = 1 << 9;
 // `PF_ParamFlag_*`.
 const CANNOT_TIME_VARY: u32 = 1 << 1;
+const CANNOT_INTERP: u32 = 1 << 2;
 const COLLAPSE_TWIRLY: u32 = 1 << 5;
 const SUPERVISE: u32 = 1 << 6;
 // `PF_ValueDisplayFlag_*`.
@@ -259,7 +262,7 @@ pub(super) fn plug_ins(root: &[Chunk<'_>]) -> BTreeMap<String, Value> {
                 if let Some(mn) = effect.take()
                     && let Some(part) = c.list_child(b"parT").filter(|p| !p.data.is_empty())
                     && !is_pseudo(&mn)
-                    && !super::write::is_aes_own(&mn)
+                    && (!super::write::is_aes_own(&mn) || super::write::keeps_imported_part(&mn))
                     && let name = kept_name(&mn)
                     && !out.contains_key(&name)
                     && let Some(data) = deflated(c, part)
@@ -508,12 +511,22 @@ pub(super) fn param(mn: &str, pard: &[u8], pdnm: Option<&str>) -> Option<EffectP
         _ => return None,
     };
     let mut name = f.cstr(16, 32);
-    let nameless = name.trim().is_empty() && matches!(kind, ParamKind::Checkbox);
+    let nameless =
+        name.trim().is_empty() && matches!(kind, ParamKind::Checkbox | ParamKind::Button);
     if (name.is_empty() || nameless) && !matches!(kind, ParamKind::Popup { .. }) {
         // A checkbox or button named by its caption.
         name = pdnm.unwrap_or_default().to_owned();
     }
     let nameless = nameless && !name.is_empty();
+    let arb_type = (f.u8(15)? == ARBITRARY)
+        .then(|| pard.get(56..58))
+        .flatten()
+        .and_then(|b| Some(u16::from_le_bytes(b.try_into().ok()?)))
+        .filter(|id| *id != 0);
+    let custom_ui_size = match (f.u16(8), f.u16(10)) {
+        (Some(w), Some(h)) if w > 0 || h > 0 => Some([w, h]),
+        _ => None,
+    };
     let still = flags & CANNOT_TIME_VARY != 0;
     let slider = matches!(kind, ParamKind::Slider { .. });
     Some(EffectParamDef {
@@ -538,6 +551,11 @@ pub(super) fn param(mn: &str, pard: &[u8], pdnm: Option<&str>) -> Option<EffectP
             default_ref,
             former_id: None,
             nameless,
+            no_ecw_ui: ui & PUI_NO_ECW_UI != 0,
+            std_control_only: ui & PUI_STD_CONTROL_ONLY != 0,
+            cannot_interp: flags & CANNOT_INTERP != 0,
+            arb_type,
+            custom_ui_size,
         },
     })
 }

@@ -1738,6 +1738,9 @@ pub fn slipped_keys(
     d: Time,
     keys: &[crate::keys::KeyRef],
 ) -> Vec<bae_anim::AttrOverride> {
+    use crate::path::PATH_ATTR;
+    use crate::spline::{self, SPLINE_DATA_ATTR, SplineMode};
+
     let t = query::layer_timing(stage, l);
     let mut changed = Vec::new();
     let factor = if t.stretch.abs() < 1.0 {
@@ -1761,13 +1764,23 @@ pub fn slipped_keys(
             if spec.keyframes.is_empty() {
                 continue;
             }
+            let paired = if attr == SPLINE_DATA_ATTR
+                && spline::spline_mode(stage, &path) != SplineMode::Bezier
+            {
+                query::attr_spec(stage, &path, PATH_ATTR)
+            } else {
+                None
+            };
             let mut out = spec.clone();
             out.keyframes = std::mem::take(&mut out.keyframes)
                 .into_iter()
+                .filter(|(kt, _)| paired.is_none_or(|s| s.keyframes.contains_key(kt)))
                 .map(|(kt, k)| {
-                    let kept = keys
-                        .iter()
-                        .any(|r| r.path == path && r.attr == attr && r.time == kt);
+                    let kept = keys.iter().any(|r| {
+                        r.path == path
+                            && r.time == kt
+                            && (r.attr == attr || (paired.is_some() && r.attr == PATH_ATTR))
+                    });
                     (if kept { kt } else { kt + shift }, k)
                 })
                 .collect();

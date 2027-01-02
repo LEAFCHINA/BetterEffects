@@ -7,13 +7,15 @@
 //! Enter, Esc or a click away from the box ends it.
 
 use bae_anim::glam::{DMat4, DVec2, DVec3};
-use bae_model::{BezierPath, PrimPath};
+use bae_model::{BezierPath, PrimPath, Stage, Time};
 use bae_motion::query::CompInfo;
+use bae_motion::spline::{self, SplineControl, SplineMode};
 use bae_ui::PanelContext;
 use bae_ui::cursor::Shape;
 use bae_ui::icons::Icon;
 use egui::{Color32, CursorIcon, Painter, Pos2, Rect, Stroke, vec2};
 
+use super::PendingPreview;
 use super::overlay::{self, EditablePath};
 use super::path_edit;
 use crate::render::View;
@@ -44,7 +46,11 @@ pub(crate) struct FreeTransform {
     /// The path when the box was made or after the last drag.
     base: BezierPath,
     now: BezierPath,
-    /// Transformed vertices.
+    spline_mode: SplineMode,
+    spline_base: Option<SplineControl>,
+    spline_now: Option<SplineControl>,
+    spline_time: Option<Time>,
+    /// Transformed vertices (control points for splines).
     indices: Vec<usize>,
     /// Path space → comp space.
     to_comp: DMat4,
@@ -56,13 +62,18 @@ pub(crate) struct FreeTransform {
     /// It was dragged out of the middle: it stays there until this ends.
     anchor_moved: bool,
     drag: Option<Drag>,
+    pending: Option<PendingPreview>,
 }
 
-fn bounds(p: &BezierPath, idx: &[usize]) -> (DVec2, DVec2) {
+fn bounds(p: &BezierPath, spline: Option<&SplineControl>, idx: &[usize]) -> (DVec2, DVec2) {
     let mut lo = DVec2::splat(f64::INFINITY);
     let mut hi = DVec2::splat(f64::NEG_INFINITY);
     for &i in idx {
-        if let Some(v) = p.vertices.get(i) {
+        let v = match spline {
+            Some(c) => c.points.get(i).map(|pt| pt.pos),
+            None => p.vertices.get(i).copied(),
+        };
+        if let Some(v) = v {
             let v = DVec2::new(v[0], v[1]);
             lo = lo.min(v);
             hi = hi.max(v);
@@ -73,7 +84,15 @@ fn bounds(p: &BezierPath, idx: &[usize]) -> (DVec2, DVec2) {
 
 impl FreeTransform {
     pub fn new(path: &EditablePath, selected: &[usize]) -> Option<Self> {
-        let n = path.path.vertices.len();
+        let spline_base = path.spline.clone().filter(|_| path.is_spline());
+        let spline_mode = if spline_base.is_some() {
+            path.spline_mode
+        } else {
+            SplineMode::Bezier
+        };
+        let n = spline_base
+            .as_ref()
+            .map_or(path.path.vertices.len(), |c| c.points.len());
         let indices: Vec<usize> = if selected.len() >= 2 {
             selected.iter().copied().filter(|i| *i < n).collect()
         } else {
@@ -82,12 +101,16 @@ impl FreeTransform {
         if indices.len() < 2 {
             return None;
         }
-        let (lo, hi) = bounds(&path.path, &indices);
+        let (lo, hi) = bounds(&path.path, spline_base.as_ref(), &indices);
         let anchor = (lo + hi) / 2.0;
         Some(FreeTransform {
             prim: path.prim.clone(),
             base: path.path.clone(),
             now: path.path.clone(),
+            spline_mode,
+            spline_now: spline_base.clone(),
+            spline_base,
+            spline_time: path.spline_time,
             indices,
             to_comp: path.to_comp,
             color: path.color,
@@ -96,6 +119,7 @@ impl FreeTransform {
             anchor,
             anchor_moved: false,
             drag: None,
+            pending: None,
         })
     }
 
@@ -190,6 +214,26 @@ impl FreeTransform {
         self.drag.is_some()
     }
 
+    pub(super) fn sync_pending(&mut self, stage: &Stage) {
+        self.pending = self.pending.filter(|p| p.active(stage));
+    }
+
+    pub(super) fn previewing(&self) -> bool {
+        self.dragging() || self.pending.is_some()
+    }
+
+    pub(super) fn preview_path(&self) -> Option<EditablePath> {
+        self.previewing().then(|| EditablePath {
+            prim: self.prim.clone(),
+            path: self.now.clone(),
+            to_comp: self.to_comp,
+            color: self.color,
+            spline_mode: self.spline_mode,
+            spline: self.spline_now.clone(),
+            spline_time: self.spline_time,
+        })
+    }
+
     /// Follow the pointer (screen). A handle scales about the opposite one,
     /// about the box's anchor with Cmd/Ctrl (AE).
     pub fn update(&mut self, view: &View, pos: Pos2, shift: bool, command: bool) {
@@ -210,6 +254,7 @@ impl FreeTransform {
             self.anchor = d.anchor_start + (p - d.start);
             self.anchor_moved = true;
             self.now = self.base.clone();
+            self.spline_now = self.spline_base.clone();
             return;
         }
         // The 2D affine map in path space: x' = m * (x - c) + c + t.
@@ -293,36 +338,96 @@ impl FreeTransform {
         if !self.anchor_moved {
             self.anchor = c + t;
         }
-        self.now = self.base.clone();
-        for &i in &self.indices {
-            self.now.vertices[i] = apply_v(self.base.vertices[i]);
-            self.now.in_tangents[i] = apply_t(self.base.in_tangents[i]);
-            self.now.out_tangents[i] = apply_t(self.base.out_tangents[i]);
+        if let Some(base_ctrl) = &self.spline_base
+            && self.spline_mode != SplineMode::Bezier
+        {
+            let mut ctrl = base_ctrl.clone();
+            for &i in &self.indices {
+                if let Some(pt) = ctrl.points.get_mut(i) {
+                    pt.pos = apply_v(pt.pos);
+                }
+            }
+            ctrl.snapshot = None;
+            let baked = spline::bake_to_bezier(self.spline_mode, &ctrl);
+            self.now = spline::remap_feathers(&self.base, &baked);
+            self.spline_now = Some(ctrl);
+        } else {
+            self.now = self.base.clone();
+            for &i in &self.indices {
+                self.now.vertices[i] = apply_v(self.base.vertices[i]);
+                self.now.in_tangents[i] = apply_t(self.base.in_tangents[i]);
+                self.now.out_tangents[i] = apply_t(self.base.out_tangents[i]);
+            }
         }
     }
 
     /// The drag ended: write the path; the box follows the new vertices.
-    pub fn release(&mut self, cx: &mut PanelContext<'_>, session: &SharedSession, info: &CompInfo) {
-        if self.drag.take().is_some() && self.now != self.base {
-            path_edit::set_vertices(cx, session, info, &self.prim, &self.now);
-            self.base = self.now.clone();
-            let (lo, hi) = bounds(&self.base, &self.indices);
-            (self.lo, self.hi) = (lo, hi);
+    pub fn release(
+        &mut self,
+        cx: &mut PanelContext<'_>,
+        session: &SharedSession,
+        info: &CompInfo,
+        ui: &egui::Ui,
+    ) {
+        if self.drag.take().is_none() {
+            return;
         }
+        if let Some(ctrl) = &self.spline_now
+            && self.spline_mode != SplineMode::Bezier
+        {
+            if self.spline_now == self.spline_base {
+                return;
+            }
+            let mut clean = ctrl.sanitized(self.spline_mode);
+            clean.snapshot = None;
+            path_edit::set_spline(cx, session, info, &self.prim, self.spline_mode, &clean);
+            self.spline_base = Some(clean.clone());
+            self.spline_now = Some(clean);
+        } else if self.now != self.base {
+            path_edit::set_vertices(cx, session, info, &self.prim, &self.now);
+        } else {
+            return;
+        }
+        // The command is queued. Keep the curve and its exact control cage together.
+        self.pending = Some(PendingPreview::new(cx.stage, ui));
+        self.base = self.now.clone();
+        (self.lo, self.hi) = bounds(&self.base, self.spline_base.as_ref(), &self.indices);
     }
 
     /// Follow the model (undo, edits elsewhere) between drags.
     pub fn sync(&mut self, path: &EditablePath) {
-        if self.drag.is_none() && path.path != self.base {
-            if path.path.vertices.len() != self.base.vertices.len() {
-                self.indices.retain(|i| *i < path.path.vertices.len());
+        if !self.previewing() {
+            self.spline_time = path.spline_time;
+            let incoming_spline = path.spline.clone().filter(|_| path.is_spline());
+            let incoming_mode = if incoming_spline.is_some() {
+                path.spline_mode
+            } else {
+                SplineMode::Bezier
+            };
+            if incoming_mode != self.spline_mode
+                || incoming_spline != self.spline_base
+                || path.path != self.base
+            {
+                let n = incoming_spline
+                    .as_ref()
+                    .map_or(path.path.vertices.len(), |c| c.points.len());
+                let prev_n = self
+                    .spline_base
+                    .as_ref()
+                    .map_or(self.base.vertices.len(), |c| c.points.len());
+                if n != prev_n {
+                    self.indices.retain(|i| *i < n);
+                }
+                self.spline_mode = incoming_mode;
+                self.spline_base = incoming_spline.clone();
+                self.spline_now = incoming_spline;
+                self.base = path.path.clone();
+                self.now = self.base.clone();
+                let (lo, hi) = bounds(&self.base, self.spline_base.as_ref(), &self.indices);
+                (self.lo, self.hi) = (lo, hi);
+                self.anchor = (lo + hi) / 2.0;
+                self.anchor_moved = false;
             }
-            self.base = path.path.clone();
-            self.now = self.base.clone();
-            let (lo, hi) = bounds(&self.base, &self.indices);
-            (self.lo, self.hi) = (lo, hi);
-            self.anchor = (lo + hi) / 2.0;
-            self.anchor_moved = false;
         }
         self.to_comp = path.to_comp;
     }
@@ -330,6 +435,11 @@ impl FreeTransform {
     /// The path as previewed.
     pub fn preview(&self) -> &BezierPath {
         &self.now
+    }
+
+    /// The spline control polygon as previewed, when transforming a spline path.
+    pub fn preview_spline(&self) -> Option<&SplineControl> {
+        self.spline_now.as_ref()
     }
 
     pub fn paint(&self, painter: &Painter, view: &View) {
@@ -340,6 +450,10 @@ impl FreeTransform {
             prim: self.prim.clone(),
             base: self.now.clone(),
             now: self.now.clone(),
+            spline_mode: self.spline_mode,
+            spline_base: self.spline_now.clone(),
+            spline_now: self.spline_now.clone(),
+            spline_time: self.spline_time,
             indices: self.indices.clone(),
             to_comp: self.to_comp,
             color: self.color,
@@ -348,10 +462,11 @@ impl FreeTransform {
             anchor: self.anchor,
             anchor_moved: self.anchor_moved,
             drag: None,
+            pending: None,
         };
         let (lo, hi) = match self.drag.as_ref().map(|d| d.grab) {
             Some(Grab::Rotate | Grab::Anchor) | None => (self.lo, self.hi),
-            _ => bounds(&self.now, &self.indices),
+            _ => bounds(&self.now, self.spline_now.as_ref(), &self.indices),
         };
         let shown = FreeTransform { lo, hi, ..shown };
         let q = shown.quad(view);

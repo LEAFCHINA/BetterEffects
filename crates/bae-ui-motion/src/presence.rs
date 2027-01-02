@@ -333,16 +333,16 @@ pub(crate) fn toggle_follow(
 /// The viewer while following someone: a frame in their color around
 /// `area` and, at its top, "Following Alex · Press Esc or click here to
 /// stop" (a click stops).
-pub(crate) fn follow_bar(ui: &Ui, cx: &PanelContext<'_>, area: Rect) {
+pub(crate) fn follow_bar(ui: &Ui, cx: &PanelContext<'_>, area: Rect) -> f32 {
     let Some(collaborators) = cx.resources.get::<Collaborators>() else {
-        return;
+        return 0.0;
     };
     let Some(id) = collaborators.following() else {
-        return;
+        return 0.0;
     };
     let people = collaborators.get();
     let Some(c) = people.iter().find(|c| c.id == id) else {
-        return;
+        return 0.0;
     };
     ui.painter().rect_stroke(
         area.shrink(1.0),
@@ -370,6 +370,7 @@ pub(crate) fn follow_bar(ui: &Ui, cx: &PanelContext<'_>, area: Rect) {
     if resp.clicked() {
         collaborators.follow(None);
     }
+    bar.bottom() - area.top() + 4.0
 }
 
 /// Where [`follow_bar`] drew its bar (tests read it from the context's data).
@@ -424,11 +425,13 @@ pub fn faces(ui: &mut Ui, resources: &bae_app::Resources, stage: &Stage) -> Opti
     ui.add_space(8.0);
     ui.spacing_mut().item_spacing.x = FACE_GAP;
     let mut out = None;
+    let mut badge_rect: Option<Rect> = None;
     // Right to left: "+N" first, then the faces from the last to the first.
     if !rest.is_empty() {
         let text = format!("+{}", rest.len());
         let names: Vec<&str> = rest.iter().map(|c| c.name.as_str()).collect();
         let resp = face(ui, color::DIVIDER, &text, &names.join(", "));
+        badge_rect = Some(badge_rect.map_or(resp.rect, |r| r.union(resp.rect)));
         if resp.on_hover_text(names.join("\n")).clicked() {
             out = Some(Invocation::with_params(
                 bae_ui::action::ids::OPEN_PANEL,
@@ -447,12 +450,16 @@ pub fn faces(ui: &mut Ui, resources: &bae_app::Resources, stage: &Stage) -> Opti
             )
         };
         let resp = face(ui, c.color, &initial(&c.name), &said);
+        badge_rect = Some(badge_rect.map_or(resp.rect, |r| r.union(resp.rect)));
         if resp.on_hover_text(tip).clicked() {
             out = Some(Invocation::with_params(
                 FOLLOW,
                 serde_json::json!({ "id": c.id }),
             ));
         }
+    }
+    if let Some(rect) = badge_rect {
+        bae_raid_ui::paint_faces_badge(ui, rect, resources.get::<bae_raid_ui::RaidUi>());
     }
     out
 }
@@ -487,10 +494,57 @@ pub(crate) struct PresenceActions;
 
 impl bae_ui::ActionHandler for PresenceActions {
     fn actions(&self) -> Vec<String> {
-        vec![GO_TO.to_owned(), FOLLOW.to_owned()]
+        vec![
+            GO_TO.to_owned(),
+            FOLLOW.to_owned(),
+            bae_ui::action::ids::UI_GOTO.to_owned(),
+        ]
     }
 
     fn handle(&self, inv: &Invocation, cx: &mut PanelContext<'_>) -> bool {
+        if inv.id == bae_ui::action::ids::UI_GOTO {
+            let Some(anchor) = bae_raid::Anchor::from_json_value(&inv.params) else {
+                return true;
+            };
+            let Some(resolved) = anchor.resolve(cx.stage) else {
+                return true;
+            };
+            let session = crate::common::session(cx.resources);
+            {
+                let mut s = session.lock();
+                if let Some(info) = query::comp_info(cx.stage, &resolved.comp) {
+                    s.open_comp(&resolved.comp);
+                    if let Some(flicks) = resolved.time_flicks {
+                        s.set_time(&info, bae_model::Time::from_flicks(flicks));
+                    }
+                }
+                if let Some(layer) = &resolved.layer {
+                    s.selected_layers = vec![layer.clone()];
+                    if let Some(prop) = &resolved.property {
+                        s.selected_props = vec![(layer.clone(), prop.clone())];
+                        s.reveal.insert(
+                            layer.clone(),
+                            Reveal::Props(vec![(layer.clone(), prop.clone())]),
+                        );
+                    }
+                }
+                s.pending_viewport = resolved.viewport_jump();
+                if resolved.follow_peer.is_some() {
+                    s.follow_view = None;
+                }
+            }
+            if let Some(peer_id) = resolved.follow_peer.as_deref()
+                && let Some(collaborators) = cx.resources.get::<Collaborators>()
+                && collaborators.get().iter().any(|c| c.id == peer_id)
+            {
+                collaborators.follow(Some(peer_id.to_owned()));
+            }
+            cx.open_panel("timeline");
+            if resolved.viewport_pos.is_some() {
+                cx.open_panel("composition");
+            }
+            return true;
+        }
         if inv.id != GO_TO && inv.id != FOLLOW {
             return false;
         }
@@ -529,6 +583,49 @@ impl Panel for CollaboratorsPanel {
             MemberMenu::Owner(_) if bae_ui::ProjectReadOnly::of(cx.resources) => MemberMenu::Hidden,
             menu => menu,
         };
+        if let Some(raid) = cx.resources.get::<bae_raid_ui::RaidUi>().cloned() {
+            let show_raid_tabs =
+                raid.effective_collab_active() || raid.read_state(|s| !s.records.is_empty());
+            if show_raid_tabs {
+                let active_comp = session.lock().active_comp.clone();
+                raid.mutate_draft(|d| {
+                    if d.active_comp_hint != active_comp {
+                        d.active_comp_hint = active_comp;
+                    }
+                });
+                let entries: Vec<bae_raid_ui::CollaboratorEntry> = people
+                    .iter()
+                    .map(|c| bae_raid_ui::CollaboratorEntry {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        color: c.color,
+                        location: location(cx.stage, c),
+                        following: following.as_deref() == Some(c.id.as_str()),
+                        is_agent: c.author.as_ref().is_some_and(|a| a.is_agent()),
+                    })
+                    .collect();
+                let mut on_jump = |id: &str, cx: &mut PanelContext<'_>| {
+                    if let Some(c) = people.iter().find(|c| c.id == id) {
+                        jump(cx, &session, c);
+                    }
+                };
+                let mut on_toggle_follow = |id: &str, cx: &mut PanelContext<'_>| {
+                    if let Some(c) = people.iter().find(|c| c.id == id) {
+                        toggle_follow(cx, &session, &collaborators, c);
+                    }
+                };
+                bae_raid_ui::collaborators_panel_ui(
+                    ui,
+                    cx,
+                    &raid,
+                    &entries,
+                    menu,
+                    &mut on_jump,
+                    &mut on_toggle_follow,
+                );
+                return;
+            }
+        }
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
@@ -536,6 +633,17 @@ impl Panel for CollaboratorsPanel {
                     ui.label(
                         egui::RichText::new(tr("Only you are editing.")).color(color::TEXT_DIM),
                     );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(tr("Teams & Connect...")).clicked() {
+                            cx.invoke("collab.teams");
+                        }
+                        if let Some(raid) = cx.resources.get::<bae_raid_ui::RaidUi>()
+                            && ui.small_button(tr("Enable solo collab")).clicked()
+                        {
+                            raid.mutate_draft(|d| d.solo_collab_enabled = true);
+                        }
+                    });
                     return;
                 }
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;

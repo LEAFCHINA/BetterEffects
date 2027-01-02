@@ -358,6 +358,84 @@ fn a_document_too_large_for_one_client_does_not_drop_its_link() {
     assert_eq!(peers.len(), 3, "{peers:?}");
 }
 
+/// A receiver that cannot fit a single edit must still receive other layers.
+/// After restart, a fresh peer with room for each edit but not the entire
+/// history must reconstruct both layers from the hub's log alone.
+#[test]
+fn segmented_history_survives_a_narrow_peer_and_hub_restart() {
+    use bae_sync::{
+        ClientId, HubLimits, HubTransport, SessionConfig, SyncSession, ThreadedTransport,
+    };
+
+    let data = tempfile::tempdir().unwrap();
+    let mut cfg = config(data.path());
+    cfg.limits.max_message = 256 << 10;
+    cfg.limits.max_incoming = 256 << 10;
+    let hub = start(cfg.clone());
+    let addr = hub.local_addr();
+    let base = base_snapshots();
+    let root = SublayerId::root();
+    let anim = sl("anim/a");
+    let mut rng = Rng::new(13);
+    let mut clients = vec![
+        Client::join(addr, PROJECT, WRITE, "editor", &base),
+        Client::join(addr, PROJECT, READ, "observer", &base),
+    ];
+    for i in 0..3 {
+        note(
+            &mut clients[0],
+            &root,
+            &format!("note{i}"),
+            224 << 10,
+            &mut rng,
+        );
+    }
+    pump_until(&mut clients, Duration::from_secs(20), |c| {
+        has_all(&c[0], &c[1], &root)
+    });
+
+    // Negotiate a lower receive limit on this WebSocket only.
+    let link = HubTransport::connect_with(
+        &url(addr, PROJECT),
+        Some(READ),
+        Duration::from_secs(30),
+        HubLimits {
+            max_incoming: 128 << 10,
+            ..HubLimits::default()
+        },
+    )
+    .unwrap();
+    clients.push(Client {
+        stage: client_stage(&base),
+        session: SyncSession::new(SessionConfig::new(ClientId::new("narrow").unwrap())),
+        link: ThreadedTransport::spawn(link, Duration::from_millis(1), || {}),
+        who: author("user:narrow"),
+        edits: 0,
+    });
+    let root_doc = DocKey::sublayer(&root);
+    pump_until(&mut clients, Duration::from_secs(20), |c| {
+        c[2].session.behind(&c[2].stage).contains(&root_doc)
+    });
+    note(&mut clients[0], &root, "tail", 100, &mut rng);
+    note(&mut clients[0], &anim, "small", 100, &mut rng);
+    pump_until(&mut clients, Duration::from_secs(20), |c| {
+        has_all(&c[0], &c[1], &root) && has_all(&c[0], &c[2], &anim)
+    });
+    assert!(!has_all(&clients[0], &clients[2], &root));
+    assert!(!clients[2].session.is_caught_up(&clients[2].stage));
+    assert_eq!(clients[2].session.behind(&clients[2].stage), [root_doc]);
+    let expected = clients[0].fingerprint();
+    drop(clients);
+    hub.shutdown();
+
+    let hub = start(cfg);
+    let mut late = [Client::join(hub.local_addr(), PROJECT, READ, "late", &base)];
+    pump_until(&mut late, Duration::from_secs(20), |c| {
+        c[0].session.is_caught_up(&c[0].stage) && c[0].fingerprint() == expected
+    });
+    assert!(late[0].session.stats().bytes_received > 256 << 10);
+}
+
 /// A WebSocket handshake for the test project written by hand, as a client
 /// of another or an older build would: the socket, and the response head.
 fn raw_websocket(addr: SocketAddr, token: &str) -> (std::net::TcpStream, String) {

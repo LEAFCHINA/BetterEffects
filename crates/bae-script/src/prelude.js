@@ -20,7 +20,7 @@
     if (version !== current) {
       version = current;
       snapshot = {
-        items: new Map(), layers: new Map(), properties: new Map(),
+        items: new Map(), layers: new Map(), properties: new Map(), keyTimes: new Map(),
         effectInfo: new Map(), parts: new Map(),
         soloed: new Map(), cameras: new Map(), audio: new Map(), mattes: new Map(),
         puppets: new Map()
@@ -102,7 +102,7 @@
   // direction the script goes: one that goes through them all asks only a few times.
   function member(list, i) {
     var row = list.rows[i], place = list.place;
-    if (!row && i >= 0 && i % 1 === 0 && (list.length < 0 || i < list.length)) {
+    if (row === undefined && i >= 0 && i % 1 === 0 && (list.length < 0 || i < list.length)) {
       var count = list.next, at = i;
       list.next *= 2;
       if (i < place.last) {
@@ -112,7 +112,7 @@
       ask(list, { at: at, count: count });
       row = list.rows[i];
     }
-    if (row) place.last = i;
+    if (row !== undefined) place.last = i;
     else size(list);
     return row;
   }
@@ -178,6 +178,16 @@
   }
   // A property's keyframes.
   function keysOf(p) { return propInfo(p).keys; }
+  // A property's keyframe times only (comp seconds), without value payloads.
+  function keyTimesOf(p) {
+    var times = reads().keyTimes;
+    if (!times.has(p._p)) times.set(p._p, new Map());
+    var attrs = times.get(p._p);
+    if (!attrs.has(p._a)) {
+      attrs.set(p._a, newList("keyTimes", "keyTimes" + p._p + "." + p._a, { path: p._p, attr: p._a }, null));
+    }
+    return attrs.get(p._a);
+  }
   function cachedRead(map, key, method, args) {
     var cache = reads()[map];
     if (!cache.has(key)) cache.set(key, H(method, args));
@@ -1341,9 +1351,33 @@
       changes(this, "set value at times");
       if (times.length !== values.length)
         g.__refuse("setValuesAtTimes", 2, "Value array does not have " + times.length + " elements.");
-      for (var i = 0; i < times.length; i++)
-        try { this._writeAt(times[i], g.__within(this, "setValuesAtTimes", 2, values[i]), i > 0); }
-        catch (e) { throw g.__misfit(this, "setValuesAtTimes", 2, values[i], e); }
+      var self = this, CHUNK = 256, chunkTimes = [], chunkValues = [], sent = 0;
+      function flush() {
+        if (!chunkTimes.length) return;
+        var res = H("setMany", {
+          path: self._p, attr: self._a,
+          times: chunkTimes, values: chunkValues,
+          firstHears: sent === 0,
+        });
+        if (res && res.failedAt !== undefined)
+          throw g.__misfit(self, "setValuesAtTimes", 2, values[sent + res.failedAt], new Error(res.error));
+        sent += chunkTimes.length;
+        chunkTimes = [];
+        chunkValues = [];
+      }
+      for (var i = 0; i < times.length; i++) {
+        var v;
+        try {
+          v = g.__within(this, "setValuesAtTimes", 2, values[i]);
+        } catch (e) {
+          flush();
+          throw g.__misfit(this, "setValuesAtTimes", 2, values[i], e);
+        }
+        chunkTimes.push(times[i]);
+        chunkValues.push(toHost(v));
+        if (chunkTimes.length === CHUNK) flush();
+      }
+      flush();
       if (times.length > 1) H("pluginHears", { path: this._p, attr: this._a });
     },
     setValueAtKey: function (i, v) {
@@ -1355,9 +1389,18 @@
     get numKeys() { return size(keysOf(this)); },
     get isTimeVarying() { return size(keysOf(this)) > 0 || this.expressionEnabled; },
     keyTime: function (i) {
-      var k = member(keysOf(this), i - 1);
-      if (!k) throw new RangeError("keyframe index " + i + " is out of range");
-      return k.time;
+      var props = reads().properties.get(this._p), info = props && props.get(this._a);
+      if (info) {
+        if (info.keys.all) {
+          var allKey = info.keys.all[i - 1];
+          if (!allKey) throw new RangeError("keyframe index " + i + " is out of range");
+          return allKey.time;
+        }
+        if (info.keys.rows[i - 1]) return info.keys.rows[i - 1].time;
+      }
+      var t = member(keyTimesOf(this), i - 1);
+      if (t === undefined) throw new RangeError("keyframe index " + i + " is out of range");
+      return t;
     },
     keyValue: function (i) {
       var k = member(keysOf(this), i - 1);
@@ -1373,13 +1416,9 @@
       H("removeKey", { path: this._p, attr: this._a, index: i });
     },
     nearestKeyIndex: function (t) {
-      if (!this.numKeys) throw new Error("After Effects error: Can not operations on keys for this property because it has no keyframes.");
-      var keys = members(keysOf(this)), best = 0, dist = Infinity;
-      for (var i = 0; i < keys.length; i++) {
-        var d = Math.abs(keys[i].time - t);
-        if (d < dist) { dist = d; best = i + 1; }
-      }
-      return best;
+      var index = H("nearestKey", { path: this._p, attr: this._a, time: Number(t) });
+      if (index === null) throw new Error("After Effects error: Can not operations on keys for this property because it has no keyframes.");
+      return index;
     },
     setInterpolationTypeAtKey: function (i, inType, outType) {
       if (!this.isInterpolationTypeValid(inType) || (outType !== undefined && !this.isInterpolationTypeValid(outType)))

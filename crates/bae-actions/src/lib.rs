@@ -167,4 +167,6 @@ pub mod ids {
     pub const REVEAL_FILE: &str = "ui.reveal_file";
     /// Bring the panel `{"panel": "…"}` to the front, open or not.
     pub const SHOW_PANEL: &str = "ui.show_panel";
+    /// Jump to a project anchor (composition, optional layer/property, time, and viewport).
+    pub const UI_GOTO: &str = "ui.goto";
 }

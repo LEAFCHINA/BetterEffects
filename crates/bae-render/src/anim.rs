@@ -691,8 +691,36 @@ impl AnimEvaluator {
             .collect();
         // Environment lights read their source layer even when it is hidden.
         mattes.extend(rc.lights.iter().filter_map(|l| Some(l.environment?.layer)));
+        // Effects with layer parameters (Set Matte, Displacement Map, ...) read
+        // their referenced layers even when hidden.
+        let mut effect_refs: Vec<usize> = Vec::new();
+        let mut frontier: Vec<usize> = rc
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.active && (l.visible || mattes.contains(&i))).then_some(i))
+            .collect();
+        while let Some(li) = frontier.pop() {
+            for fx in rc.layers[li].effects.iter().filter(|fx| fx.enabled) {
+                for (_, val) in &fx.params {
+                    if let bae_model::Value::PrimRef(target) = val
+                        && let Some(idx) = rc.layers.iter().position(|r| &r.path == target)
+                        && idx != li
+                        && !effect_refs.contains(&idx)
+                    {
+                        effect_refs.push(idx);
+                        if rc.layers[idx].active {
+                            frontier.push(idx);
+                        }
+                    }
+                }
+            }
+        }
         for (i, l) in rc.layers.iter_mut().enumerate() {
-            l.inert = !(l.active && l.visible) && !parents.contains(&i) && !mattes.contains(&i);
+            l.inert = !(l.active && l.visible)
+                && !parents.contains(&i)
+                && !mattes.contains(&i)
+                && !effect_refs.contains(&i);
         }
         for (i, l) in rc.layers.iter_mut().enumerate() {
             if l.active && l.quality == bae_anim::LayerQuality::Wireframe {

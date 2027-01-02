@@ -26,6 +26,8 @@ pub type Helper = Child;
 #[derive(Debug)]
 pub struct Helper {
     process: std::os::windows::io::OwnedHandle,
+    /// Keeps any child processes spawned by an unseen helper bound to its lifetime.
+    job: Option<std::os::windows::io::OwnedHandle>,
     id: u32,
 }
 
@@ -56,9 +58,13 @@ impl Drop for Helper {
 
 #[cfg(windows)]
 impl Helper {
-    pub(crate) fn new(process: std::os::windows::io::OwnedHandle, id: u32) -> Self {
+    pub(crate) fn new(
+        process: std::os::windows::io::OwnedHandle,
+        job: Option<std::os::windows::io::OwnedHandle>,
+        id: u32,
+    ) -> Self {
         HELPERS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-        Helper { process, id }
+        Helper { process, job, id }
     }
 
     /// Its number, while this is there.
@@ -66,12 +72,17 @@ impl Helper {
         self.id
     }
 
-    /// Ends it.
+    /// Ends it and any child processes bound to its job object.
     pub fn kill(&mut self) -> std::io::Result<()> {
         // SAFETY: a process this opened.
-        match unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.handle(), 1) } {
-            0 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        let killed =
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.handle(), 1) };
+        let err = (killed == 0).then(std::io::Error::last_os_error);
+        // Closing the job handle terminates descendants even if the parent already exited.
+        drop(self.job.take());
+        match err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 

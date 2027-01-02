@@ -28,6 +28,26 @@ pub(crate) struct LayerMasks {
 }
 
 impl LayerMasks {
+    /// Resolve capture and pointer movement before evaluating any mask preview.
+    pub(crate) fn follow(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        cx: &PanelContext<'_>,
+        session: &SharedSession,
+        view: &View,
+    ) {
+        self.select.sync_pending(cx.stage);
+        self.pen.sync_pending(cx.stage);
+        self.select.check_capture(ui, session);
+        let snapping = crate::tools::shared(cx.resources).lock().options.snapping;
+        self.select.follow(ui, resp, snapping, view, session);
+    }
+
+    pub(crate) fn paints_outline(&self, tool: Tool, prim: &PrimPath) -> bool {
+        tool.is_pen() || tool == Tool::Selection && self.select.paints_outline(prim)
+    }
+
     /// Whether `tool` edits masks here.
     pub(crate) fn takes(tool: Tool) -> bool {
         tool == Tool::Selection || tool.is_shape() || tool.is_pen()
@@ -77,7 +97,7 @@ impl LayerMasks {
         view: &View,
         layer: &PrimPath,
         tool: Tool,
-    ) {
+    ) -> Tool {
         let on = Some(layer);
         self.select.masks_of = on.cloned();
         let arrows = [
@@ -148,6 +168,7 @@ impl LayerMasks {
             tool,
             &painter,
             on,
+            &mut self.select.vertices,
         );
         feather_tool::frame(
             &mut self.feather,
@@ -191,6 +212,7 @@ impl LayerMasks {
                     .unwrap_or_else(|| cursor::for_tool(shown, hover)),
             );
         }
+        tool
     }
 
     /// The masks of the layer that can be edited.
@@ -201,7 +223,14 @@ impl LayerMasks {
         view: &View,
     ) -> Vec<overlay::EditablePath> {
         let layers = self.select.masks_of.as_slice();
-        overlay::editable_paths(cx.stage, comp, layers, None, Some(view))
+        overlay::editable_paths_with_preview(
+            cx.stage,
+            comp,
+            layers,
+            None,
+            Some(view),
+            &self.select.editable_previews(),
+        )
     }
 
     /// An arrow key: the points selected, else the masks selected whole, move by `d`

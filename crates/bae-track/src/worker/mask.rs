@@ -57,28 +57,41 @@ impl MaskMethod {
     }
 }
 
-/// The `attr.set_many` edits that key the tracked mask paths.
-pub fn keys(
-    stage: &Stage,
-    frames: &[(Time, Vec<(PrimPath, BezierPath)>)],
-) -> Vec<serde_json::Value> {
-    frames
-        .iter()
-        .flat_map(|(t, paths)| {
-            paths.iter().map(move |(m, path)| {
-                serde_json::json!({"path": m, "attr": "path", "time": query::to_key_time(stage, m, *t),
-                       "value": Value::Bezier(path.clone().into())})
-            })
-        })
-        .collect()
+/// One tracked mask path at a frame, plus its warped spline control polygon when non-Bezier.
+#[derive(Clone, Debug)]
+pub struct TrackedMask {
+    pub mask: PrimPath,
+    pub path: BezierPath,
+    pub spline: Option<bae_motion::spline::SplineControl>,
+}
+
+/// The `attr.set_many` edits that key the tracked mask paths (and spline control cages).
+pub fn keys(stage: &Stage, frames: &[(Time, Vec<TrackedMask>)]) -> Vec<serde_json::Value> {
+    let mut edits = Vec::new();
+    for (t, paths) in frames {
+        for tm in paths {
+            let key_time = query::to_key_time(stage, &tm.mask, *t);
+            edits.push(serde_json::json!({
+                "path": tm.mask,
+                "attr": bae_motion::path::PATH_ATTR,
+                "time": key_time,
+                "value": Value::Bezier(tm.path.clone().into()),
+            }));
+            if let Some(ctrl) = &tm.spline {
+                edits.push(serde_json::json!({
+                    "path": tm.mask,
+                    "attr": bae_motion::spline::SPLINE_DATA_ATTR,
+                    "time": key_time,
+                    "value": Value::String(bae_motion::spline::encode_control(ctrl)),
+                }));
+            }
+        }
+    }
+    edits
 }
 
 /// Adds a frame to those found, or puts it in the place of the one there was.
-pub fn keep(
-    frames: &mut Vec<(Time, Vec<(PrimPath, BezierPath)>)>,
-    time: Time,
-    paths: Vec<(PrimPath, BezierPath)>,
-) {
+pub fn keep(frames: &mut Vec<(Time, Vec<TrackedMask>)>, time: Time, paths: Vec<TrackedMask>) {
     match frames.iter().rposition(|(t, _)| *t == time) {
         Some(i) => frames[i].1 = paths,
         None => frames.push((time, paths)),
@@ -478,7 +491,7 @@ impl Analysis<'_> {
         masks: &[(PrimPath, BezierPath)],
         method: MaskMethod,
         picture: &mut impl FnMut(Time) -> Result<Image, String>,
-        mut emit: impl FnMut(Time, Vec<(PrimPath, BezierPath)>, f64) -> Result<(), String>,
+        mut emit: impl FnMut(Time, Vec<TrackedMask>, f64) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut t = self.start;
         let shown = |t: Time| t >= self.lo && t < self.hi;
@@ -487,19 +500,59 @@ impl Analysis<'_> {
         }
         let image = picture(t)?;
         let mut followed = Vec::new();
-        for (_, path) in masks {
-            let around = self.around(&image, &outline(path), DMat3::IDENTITY, 8.0)?;
-            let mask = around.and_then(|p| Followed::new(path, method.freedom(), p));
+        let mut spline_states = Vec::with_capacity(masks.len());
+        let mut start_emitted = Vec::with_capacity(masks.len());
+        for (prim, start_path) in masks {
+            let around = self.around(&image, &outline(start_path), DMat3::IDENTITY, 8.0)?;
+            let mask = around.and_then(|p| Followed::new(start_path, method.freedom(), p));
             followed.push(mask.ok_or("The mask is outside the picture")?);
+            let mode = bae_motion::spline::spline_mode(self.stage, prim);
+            let start_ctrl = if mode != bae_motion::spline::SplineMode::Bezier {
+                let key_t = query::to_key_time(self.stage, prim, t);
+                bae_motion::spline::read_control(self.stage, prim, Some(key_t))
+                    .map(|c| bae_motion::spline::sync_control_to_path(mode, &c, start_path))
+            } else {
+                None
+            };
+            start_emitted.push(TrackedMask {
+                mask: prim.clone(),
+                path: start_path.clone(),
+                spline: start_ctrl.clone(),
+            });
+            spline_states.push((mode, start_ctrl));
         }
         drop(image);
-        emit(t, masks.to_vec(), 100.)?;
+        emit(t, start_emitted, 100.)?;
         // The frames since all masks were last seen, and where they were taken to be.
         let mut unsure: Vec<(Time, Vec<Place>)> = Vec::new();
         let mut last: Vec<DMat3> = followed.iter().map(|m| m.moved).collect();
         let paths = |followed: &[Followed], places: &[DMat3]| {
-            let of = masks.iter().zip(followed).zip(places);
-            of.map(|(((name, _), mask), place)| (name.clone(), moved(&mask.path, place)))
+            masks
+                .iter()
+                .zip(&spline_states)
+                .zip(followed)
+                .zip(places)
+                .map(|((((name, _), (mode, start_ctrl)), mask), place)| {
+                    if let Some(ctrl) = start_ctrl {
+                        let warped = bae_motion::spline::warp_control(ctrl, |p| {
+                            point(place, DVec2::from(p)).to_array()
+                        });
+                        let baked = bae_motion::spline::bake_to_bezier(*mode, &warped);
+                        let path =
+                            bae_motion::spline::remap_feathers(&moved(&mask.path, place), &baked);
+                        TrackedMask {
+                            mask: name.clone(),
+                            path,
+                            spline: Some(warped),
+                        }
+                    } else {
+                        TrackedMask {
+                            mask: name.clone(),
+                            path: moved(&mask.path, place),
+                            spline: None,
+                        }
+                    }
+                })
                 .collect::<Vec<_>>()
         };
         while !self.stop.load(Ordering::Relaxed) {

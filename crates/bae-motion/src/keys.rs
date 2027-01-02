@@ -23,7 +23,9 @@ use bae_model::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::path::PATH_ATTR;
 use crate::query;
+use crate::spline::{self, SPLINE_DATA_ATTR, SplineMode};
 use crate::util::{check_animatable, ensure_unlocked, fail, write_attr};
 
 /// One keyframe, identified by its attribute and keyframe time.
@@ -94,6 +96,81 @@ fn animated_spec(
         }
     }
     Ok(spec)
+}
+
+fn spline_track<'a>(
+    stage: &'a bae_model::Stage,
+    path: &PrimPath,
+    attr: &str,
+) -> Option<(&'a AttrSpec, SplineMode)> {
+    if attr != PATH_ATTR {
+        return None;
+    }
+    let data = query::attr_spec(stage, path, SPLINE_DATA_ATTR)?;
+    let mode = spline::spline_mode(stage, path);
+    (mode != SplineMode::Bezier).then_some((data, mode))
+}
+
+/// Carry the control polygon with each visible path key, in the same transaction.
+/// Each destination maps to its old time, or None for a replacement Bezier.
+/// Unlisted keys stay in place. Read from the old tracks so swaps and overwrites
+/// cannot lose a source key or revive a discarded control key.
+fn write_key_edit(
+    tx: &mut Transaction<'_>,
+    path: &PrimPath,
+    attr: &str,
+    spec: AttrSpec,
+    origins: impl IntoIterator<Item = (Time, Option<Time>)>,
+    static_time: Option<Time>,
+) -> Result<(), CommandError> {
+    let stage = tx.stage();
+    if let Some((data, mode)) = spline_track(stage, path, attr) {
+        let old = query::attr_spec(stage, path, PATH_ATTR);
+        let control_value = |source: Option<Time>, value: &Value| {
+            let Value::Bezier(bezier) = value else {
+                return None;
+            };
+            let old_key = source.filter(|t| old.is_some_and(|s| s.keyframes.contains_key(t)));
+            if let Some(key) = old_key.and_then(|t| data.keyframes.get(&t)) {
+                return Some(key.value.clone());
+            }
+            let control = match source.and_then(|t| spline::read_control(stage, path, Some(t))) {
+                // Older trackers moved the baked key alone. Preserve the same
+                // alignment the viewer used before this key gained a control.
+                Some(c) if old_key.is_some() => spline::sync_control_to_path(mode, &c, bezier),
+                Some(c) => c,
+                None => spline::convert_control(SplineMode::Bezier, None, bezier, mode),
+            };
+            Some(Value::String(spline::encode_control(&control)))
+        };
+        let mut next = AttrSpec {
+            value: data.value.clone(),
+            expression: data.expression.clone(),
+            ..Default::default()
+        };
+        if spec.is_animated() {
+            let origins: BTreeMap<_, _> = origins.into_iter().collect();
+            for (&t, key) in &spec.keyframes {
+                let source = origins.get(&t).copied().unwrap_or(Some(t));
+                if let Some(value) = control_value(source, &key.value) {
+                    // Use the final path key's timing, including automatic eases.
+                    next.keyframes.insert(
+                        t,
+                        Keyframe {
+                            value,
+                            ..key.clone()
+                        },
+                    );
+                }
+            }
+        } else if let Some(value) = &spec.value {
+            next.value = control_value(static_time, value);
+        }
+        if &next != data {
+            write_attr(tx, path, SPLINE_DATA_ATTR, next)?;
+        }
+    }
+    write_attr(tx, path, attr, spec)
 }
 
 /// Recompute AE's automatic keyframe values of `attr` (auto-Bezier eases and
@@ -222,7 +299,7 @@ impl Command for SetAnimated {
             spec.keyframes.clear();
             spec.value = Some(value);
         }
-        write_attr(tx, &p.path, &p.attr, spec)
+        write_key_edit(tx, &p.path, &p.attr, spec, [], Some(p.time))
     }
 }
 
@@ -728,7 +805,7 @@ impl Command for EaseKeys {
                 k.flags.temporal_auto_bezier = false;
                 k.flags.temporal_continuous = p.mode == EaseMode::EasyEase;
             }
-            write_attr(tx, &path, &attr, spec)?;
+            write_key_edit(tx, &path, &attr, spec, [], None)?;
         }
         Ok(())
     }
@@ -798,7 +875,7 @@ impl Command for SetInterpolation {
                 }
                 k.flags.temporal_auto_bezier = false;
             }
-            write_attr(tx, &path, &attr, spec)?;
+            write_key_edit(tx, &path, &attr, spec, [], None)?;
         }
         Ok(())
     }
@@ -842,7 +919,10 @@ impl Command for MoveKeys {
                 out.keys.push(KeyRef::new(path.clone(), attr.clone(), nt));
             }
             refresh_auto(&attr, &mut spec);
-            write_attr(tx, &path, &attr, spec)?;
+            let origins = times
+                .into_iter()
+                .map(|t| (t.saturating_add(p.delta), Some(t)));
+            write_key_edit(tx, &path, &attr, spec, origins, None)?;
         }
         Ok(out)
     }
@@ -873,14 +953,16 @@ impl Command for DeleteKeys {
             for t in &times {
                 last = spec.keyframes.remove(t).map(|k| k.value);
             }
-            if spec.keyframes.is_empty() && spec.value.is_none() {
+            if spec.keyframes.is_empty()
+                && (spec.value.is_none() || spline_track(tx.stage(), &path, &attr).is_some())
+            {
                 spec.value = last;
             }
             refresh_auto(&attr, &mut spec);
             if attr == crate::text::SOURCE {
                 crate::text::with_name(tx, &path, |tx| write_attr(tx, &path, &attr, spec))?;
             } else {
-                write_attr(tx, &path, &attr, spec)?;
+                write_key_edit(tx, &path, &attr, spec, [], times.last().copied())?;
             }
         }
         Ok(())
@@ -930,7 +1012,10 @@ impl Command for ReverseKeys {
                 out.keys.push(KeyRef::new(path.clone(), attr.clone(), nt));
             }
             refresh_auto(&attr, &mut spec);
-            write_attr(tx, &path, &attr, spec)?;
+            let origins = times
+                .into_iter()
+                .map(|t| (Time(lo.0 + hi.0 - t.0), Some(t)));
+            write_key_edit(tx, &path, &attr, spec, origins, None)?;
         }
         Ok(out)
     }
@@ -1126,12 +1211,16 @@ fn paste_into(
     if expression.is_some() {
         spec.expression = expression;
     }
-    if value_only && spec.keyframes.is_empty() {
-        if let Some(c) = keys.into_iter().next() {
-            check_value(tx, path, attr, &c.keyframe.value)?;
-            spec.value = Some(c.keyframe.value);
-        }
+    // An expression-only paste carries no new geometry.
+    if keys.is_empty() {
         write_attr(tx, path, attr, spec)?;
+        return Ok(Vec::new());
+    }
+    if value_only && spec.keyframes.is_empty() {
+        let c = keys.into_iter().next().expect("non-empty");
+        check_value(tx, path, attr, &c.keyframe.value)?;
+        spec.value = Some(c.keyframe.value);
+        write_key_edit(tx, path, attr, spec, [], None)?;
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -1151,7 +1240,8 @@ fn paste_into(
     }
     spec.keyframes.extend(added);
     refresh_auto(attr, &mut spec);
-    write_attr(tx, path, attr, spec)?;
+    let origins = out.iter().map(|key| (key.time, None));
+    write_key_edit(tx, path, attr, spec, origins, None)?;
     Ok(out)
 }
 
@@ -1409,11 +1499,18 @@ impl Command for EditKeys {
                 }
             }
             let edits: Vec<&KeyEdit> = mine.iter().map(|(_, e)| *e).collect();
-            let (spec, times) = apply_key_edits(&attr, &spec, &edits);
-            for ((i, _), t) in mine.iter().zip(times) {
+            let (spec, destinations) = apply_key_edits(&attr, &spec, &edits);
+            for ((i, _), &t) in mine.iter().zip(&destinations) {
                 out.keys[*i].time = t;
             }
-            write_attr(tx, &path, &attr, spec)?;
+            // Multiple edits can refer to one source. Match apply_key_edits'
+            // first-seen order and replace the control data if any sets a value.
+            let origins = times.into_iter().map(|t| {
+                let i = edits.iter().position(|e| e.key.time == t).expect("grouped");
+                let replaced = edits.iter().any(|e| e.key.time == t && e.value.is_some());
+                (destinations[i], (!replaced).then_some(t))
+            });
+            write_key_edit(tx, &path, &attr, spec, origins, None)?;
         }
         Ok(out)
     }

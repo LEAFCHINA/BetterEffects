@@ -1231,6 +1231,152 @@ fn masks_are_made_and_changed_in_the_layer_panel() {
 }
 
 #[test]
+fn masks_follow_two_point_drags_through_release_and_recover_from_focus_loss() {
+    use bae_motion::spline::{self, SplineControl, SplineMode, SplinePoint};
+    use bae_ui::{Panel, PanelContext, PanelId, PanelRequests};
+    use egui::{Pos2, Shape, vec2};
+    use serde_json::json;
+
+    fn on_outline(shape: &Shape, color: egui::Color32, at: Pos2) -> bool {
+        match shape {
+            Shape::Vec(v) => v.iter().any(|s| on_outline(s, color, at)),
+            Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(color) => {
+                p.points.iter().any(|p| p.distance(at) < 0.001)
+            }
+            _ => false,
+        }
+    }
+
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // The 640 x 360 layer is centered above the timeline and toolbar.
+    let at = |[x, y]: [f64; 2]| pos2(320.0 + x as f32, 185.0 + y as f32);
+    for mode in [SplineMode::Bezier, SplineMode::BSpline, SplineMode::XSpline] {
+        let mut h = Harness::new();
+        h.resources.insert(crate::tools::SharedTools::default());
+        crate::tools::shared(&h.resources)
+            .lock()
+            .set(crate::tools::Tool::Selection);
+        let (comp, solid, _) = h.comp_with_layers();
+        h.session().lock().open_comp(&comp);
+        h.session().lock().layer_panel = Some(solid.clone());
+        h.run(
+            "mask.create",
+            json!({"layer": solid, "kind": "rect", "position": [200, 180], "size": [200, 120]}),
+        );
+        let mask = h.stage.children(&solid.child("masks").unwrap())[0].clone();
+        let shape = |h: &Harness| {
+            let Some(Value::Bezier(b)) = query::sample_attr(&h.stage, &mask, "path", Time::ZERO)
+            else {
+                panic!("missing mask path")
+            };
+            b
+        };
+        let base = SplineControl {
+            closed: true,
+            points: shape(&h)
+                .vertices
+                .iter()
+                .map(|&p| SplinePoint::new(p, 0.5))
+                .collect(),
+            snapshot: None,
+        };
+        if mode != SplineMode::Bezier {
+            h.run(
+                "spline.set_points",
+                json!({"path": mask, "mode": mode, "control": base}),
+            );
+        }
+        let revision = h.stage.revision();
+        let color = crate::viewer::mask_color(&h.stage, &mask);
+        let start = at(base.points[0].pos);
+        let mut panel = LayerPanel::new(None);
+        h.frame("layer", &mut panel, Vec::new());
+
+        // Inspect the real panel's painter output before executing any command.
+        let mut draw = |h: &Harness, events: Vec<Event>, dx: f64| {
+            let mut requests = PanelRequests::default();
+            let id = PanelId::new("layer");
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let out = h.ctx.run_ui(raw, |ui| {
+                let mut cx = PanelContext::new(
+                    &id,
+                    "layer",
+                    &h.stage,
+                    &h.author,
+                    &h.resources,
+                    &mut requests,
+                );
+                cx.focused = true;
+                panel.ui(ui, &mut cx);
+            });
+            let mut expected = base.clone();
+            expected.points[0].pos[0] += dx;
+            let point = at(expected.points[0].pos);
+            let path = spline::bake_to_bezier(mode, &expected);
+            let first = at(path.vertices[0]);
+            assert!(
+                out.shapes
+                    .iter()
+                    .any(|s| on_outline(&s.shape, color, first)),
+                "{mode:?} outline at {first:?}, dx={dx}"
+            );
+            let centers = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if mode == SplineMode::Bezier && r.fill == color => {
+                        Some(r.rect.center() - vec2(0.5, 0.5))
+                    }
+                    Shape::Circle(c) if mode != SplineMode::Bezier && c.fill == color => {
+                        Some(c.center)
+                    }
+                    _ => None,
+                })
+                .filter(|p| p.distance(start) < 20.0)
+                .collect::<Vec<_>>();
+            assert_eq!(centers, [point], "{mode:?} selected point, dx={dx}");
+            requests
+        };
+
+        // Lose capture with a gesture in progress. Its eventual release must
+        // neither commit the abandoned edit nor capture the next gesture.
+        let away = start + vec2(12.0, 0.0);
+        for (events, dx) in [
+            (vec![Event::PointerMoved(start), button(start, true)], 0.0),
+            (vec![Event::PointerMoved(away)], 12.0),
+            (vec![Event::WindowFocused(false)], 0.0),
+            (vec![Event::WindowFocused(true), button(away, false)], 0.0),
+            (vec![Event::PointerMoved(start), button(start, true)], 0.0),
+            (vec![Event::PointerMoved(start + vec2(2.0, 0.0))], 2.0),
+        ] {
+            assert!(draw(&h, events, dx).invocations.is_empty(), "{mode:?}");
+        }
+        let end = start + vec2(2.0, 0.0);
+        let release = draw(&h, vec![button(end, false)], 2.0);
+        assert_eq!(release.invocations.len(), 1, "{mode:?}");
+        assert!(draw(&h, Vec::new(), 2.0).invocations.is_empty());
+        assert_eq!(h.stage.revision(), revision);
+        h.apply(release);
+        assert!(draw(&h, Vec::new(), 2.0).invocations.is_empty());
+        let mut expected = base;
+        expected.points[0].pos[0] += 2.0;
+        assert_eq!(*shape(&h), spline::bake_to_bezier(mode, &expected));
+        if mode != SplineMode::Bezier {
+            assert_eq!(spline::read_control(&h.stage, &mask, None), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn anchor_path_drag_in_layer_view_only_changes_the_second_anchor_key() {
     use crate::layer_panel::Show;
     use serde_json::json;

@@ -63,8 +63,8 @@ pub(crate) fn tracker_row(stage: &Stage, id: &str) -> Option<PrimPath> {
         .then_some(path)
 }
 
-/// Track Mask: a frame's time and the masks' paths there.
-type Masks = Vec<(bae_model::Time, Vec<(PrimPath, bae_model::BezierPath)>)>;
+/// Track Mask: a frame's time and the masks' tracked paths (and spline controls) there.
+type Masks = Vec<(bae_model::Time, Vec<worker::mask::TrackedMask>)>;
 type Shared = Arc<Mutex<State>>;
 /// Another project is open now: what is analyzed for the last one ends.
 pub fn project_opened(resources: &Resources) {
@@ -146,7 +146,7 @@ pub(crate) fn mask_for_test(
     (mask, path): (&PrimPath, &bae_model::BezierPath),
     start: bae_model::Time,
     step: i32,
-) -> Masks {
+) -> Vec<(bae_model::Time, Vec<(PrimPath, bae_model::BezierPath)>)> {
     let ui = egui::Context::default();
     let mode = worker::Mode::Mask {
         masks: vec![(mask.clone(), path.clone())],
@@ -170,6 +170,9 @@ pub(crate) fn mask_for_test(
         }
     }
     frames
+        .into_iter()
+        .map(|(t, paths)| (t, paths.into_iter().map(|tm| (tm.mask, tm.path)).collect()))
+        .collect()
 }
 
 /// Shows `track` as the Tracker panel's current one, for tests of the Layer
@@ -906,7 +909,7 @@ fn record(cx: &mut PanelContext<'_>, s: &mut State, tracker: &PrimPath) {
     // Track Mask: every tracked frame keys the Mask Path.
     let mut masks = std::mem::take(&mut s.live_masks);
     for (_, paths) in &mut masks {
-        paths.retain(|(mask, _)| cx.stage.has_prim(mask));
+        paths.retain(|tm| cx.stage.has_prim(&tm.mask));
     }
     let edits = worker::mask::keys(cx.stage, &masks);
     if !edits.is_empty() {

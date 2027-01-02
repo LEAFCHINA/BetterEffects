@@ -19,6 +19,9 @@ pub(crate) const SET_FIRST_VERTEX: &str = "motion.layer.set_first_vertex";
 pub(crate) const CONVERT: &str = "motion.layer.convert_to_bezier_path";
 pub(crate) const GROUP: &str = "motion.layer.group_shapes";
 pub(crate) const UNGROUP: &str = "motion.layer.ungroup_shapes";
+pub(crate) const SPLINE_BEZIER: &str = "motion.layer.spline_bezier";
+pub(crate) const SPLINE_BSPLINE: &str = "motion.layer.spline_bspline";
+pub(crate) const SPLINE_XSPLINE: &str = "motion.layer.spline_xspline";
 
 /// `(id, English title)`, for the shortcut editor.
 pub(crate) const ACTIONS: &[(&str, &str)] = &[
@@ -28,6 +31,9 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
     (CONVERT, "Convert To Bezier Path"),
     (GROUP, "Group Shapes"),
     (UNGROUP, "Ungroup Shapes"),
+    (SPLINE_BEZIER, "Bezier"),
+    (SPLINE_BSPLINE, "Nuke B-Spline"),
+    (SPLINE_XSPLINE, "Mocha X-Spline"),
 ];
 
 /// Shape groups and items selected in the Timeline (their rows, or one of
@@ -173,6 +179,14 @@ pub(crate) fn all_roto(cx: &MenuContext<'_>) -> bool {
     })
 }
 
+pub(crate) fn all_spline_mode(cx: &MenuContext<'_>, mode: bae_motion::spline::SplineMode) -> bool {
+    with_targets(cx, |t| {
+        !t.is_empty()
+            && t.iter()
+                .all(|p| bae_motion::spline::spline_mode(cx.stage, p) == mode)
+    })
+}
+
 /// Closed closes open paths; a closed one shows checked and greyed (AE 26,
 /// #591's tester data).
 pub(crate) fn any_open(cx: &MenuContext<'_>) -> bool {
@@ -259,6 +273,20 @@ pub(crate) fn handle(id: &str, cx: &mut PanelContext<'_>) -> bool {
                 json!({"paths": [p], "edit": "first_vertex", "index": i}),
             )
         }),
+        SPLINE_BEZIER | SPLINE_BSPLINE | SPLINE_XSPLINE => {
+            let mode = match id {
+                SPLINE_BSPLINE => bae_motion::spline::SplineMode::BSpline,
+                SPLINE_XSPLINE => bae_motion::spline::SplineMode::XSpline,
+                _ => bae_motion::spline::SplineMode::Bezier,
+            };
+            let t = targets(stage, &session);
+            (!t.is_empty()).then(|| {
+                (
+                    "path.edit_whole",
+                    json!({"paths": t, "edit": "spline_mode", "mode": mode}),
+                )
+            })
+        }
         _ => return false,
     };
     if let Some((command, params)) = params {

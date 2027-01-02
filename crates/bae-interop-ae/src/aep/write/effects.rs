@@ -685,12 +685,21 @@ fn pard(kind: u8, p: Option<&EffectParamDef>, size: [f64; 2]) -> ([u8; 148], Opt
         word(
             &mut d,
             4,
-            u32::from(f.hidden) << 9 | u32::from(f.disabled) << 5,
+            u32::from(f.custom_ui) << 1
+                | u32::from(f.std_control_only) << 2
+                | u32::from(f.no_ecw_ui) << 3
+                | u32::from(f.disabled) << 5
+                | u32::from(f.hidden) << 9,
         );
+        if let Some([w, h]) = f.custom_ui_size {
+            put(&mut d, 8, w.to_be_bytes());
+            put(&mut d, 10, h.to_be_bytes());
+        }
         word(
             &mut d,
             48,
-            u32::from(f.cannot_time_vary) << 1
+            u32::from(f.cannot_time_vary || kind == NO_DATA) << 1
+                | u32::from(f.cannot_interp) << 2
                 | u32::from(f.collapsed) << 5
                 | u32::from(f.supervise) << 6,
         );
@@ -754,14 +763,18 @@ fn pard(kind: u8, p: Option<&EffectParamDef>, size: [f64; 2]) -> ([u8; 148], Opt
             word(&mut d, 56, mask);
             word(&mut d, 64, mask);
         }
+        ARBITRARY => {
+            if let Some(id) = p.and_then(|p| p.flags.arb_type) {
+                put(&mut d, 56, id.to_le_bytes());
+            }
+        }
         GROUP_END => d[7] = 8,
         // A button's caption follows it; without it AE reports the
-        // project's data as missing. Those of AE's own effects have no name.
+        // project's data as missing. Nameless buttons and AE's own keep d[16..48] zeroed.
         BUTTON => {
-            if p.is_none_or(|p| p.flags.ae_type.is_none()) {
+            if p.is_none_or(|p| p.flags.ae_type.is_none() || p.flags.nameless) {
                 d[16..48].fill(0);
             }
-            d[58] = 100;
             text = Some(p.map(|p| p.name.clone()).unwrap_or_default());
         }
         _ => {}
@@ -964,6 +977,7 @@ impl Chunks {
                     .as_ref()
                     .or_else(|| a.keyframes.values().next().map(|k| &k.value))
             });
+            let start = props.0.len();
             match p.kind {
                 NO_DATA | GROUP_START | GROUP_END | BUTTON => props.row(&param, timing),
                 // A layer is always there, the one it starts on too: without, AE has
@@ -1000,6 +1014,8 @@ impl Chunks {
                         props.custom(&param, a, timing)?;
                     } else if let Some(v) = own {
                         props.custom(&param, &AttrSpec::with_value(v.clone()), timing)?;
+                    } else if p.def.is_some_and(|d| d.flags.arb_type.is_some()) {
+                        props.custom_empty(&param, timing);
                     }
                 }
                 PATH => {}
@@ -1018,6 +1034,9 @@ impl Chunks {
                         props.effect_value(&param, &a, timing, kind, range, size)?;
                     }
                 }
+            }
+            if props.0.len() > start && p.def.is_some_and(|d| d.flags.hidden) {
+                props.hide(start);
             }
         }
         if mn == paint::EFFECT {
@@ -1746,5 +1765,264 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 293);
+    }
+
+    /// Exports a `mochaAECC`-shaped effect and checks `tdsb` visibility bits, `pard` flags/ids,
+    /// button `pdnm` captions, `NO_DATA` custom UI size, and empty `LIST aRbs` on `2326`.
+    #[test]
+    fn mocha_effect_exports_hidden_tdsb_arb_metadata_and_button_captions() {
+        let mut attrs = bae_model::AttrMap::new();
+        attrs.insert(
+            "match_name".into(),
+            AttrSpec::with_value(Value::String("mochaAECC".into())),
+        );
+        attrs.insert(
+            "param:2323".into(),
+            AttrSpec::with_value(Value::Bytes(b"MXIHDATA".to_vec().into())),
+        );
+        attrs.insert(
+            "param:2326".into(),
+            AttrSpec::with_value(Value::Bytes(Vec::new().into())),
+        );
+        let effect = PrimTree {
+            name: "Mocha AE".into(),
+            spec: bae_model::PrimSpec {
+                attrs,
+                ..Default::default()
+            },
+            children: Vec::new(),
+        };
+        let layer_tree = PrimTree {
+            name: "Layer".into(),
+            spec: Default::default(),
+            children: Vec::new(),
+        };
+        let make = |id: u32, name: &str, kind: ParamKind, flags: ParamFlags| EffectParamDef {
+            id,
+            name: name.into(),
+            match_name: None,
+            kind,
+            default: None,
+            flags,
+        };
+        let mut params: Vec<EffectParamDef> = ae_params("mochaAECC")
+            .unwrap()
+            .into_iter()
+            .map(|(id, kind)| {
+                let (name, pk, flags) = match id {
+                    2323 => (
+                        "mocha Arb Data 0",
+                        ParamKind::ArbitraryData,
+                        ParamFlags {
+                            hidden: true,
+                            no_ecw_ui: true,
+                            cannot_time_vary: true,
+                            ae_type: Some(ARBITRARY),
+                            arb_type: Some(2323),
+                            ..Default::default()
+                        },
+                    ),
+                    2326 => (
+                        "mocha Arb Data 1",
+                        ParamKind::ArbitraryData,
+                        ParamFlags {
+                            hidden: true,
+                            no_ecw_ui: true,
+                            cannot_time_vary: true,
+                            ae_type: Some(ARBITRARY),
+                            arb_type: Some(2326),
+                            ..Default::default()
+                        },
+                    ),
+                    2353 => (
+                        "Launch Mocha AE",
+                        ParamKind::Button,
+                        ParamFlags {
+                            custom_ui: true,
+                            cannot_time_vary: true,
+                            ae_type: Some(NO_DATA),
+                            custom_ui_size: Some([117, 36]),
+                            ..Default::default()
+                        },
+                    ),
+                    2362 => (
+                        "Right View",
+                        ParamKind::Layer,
+                        ParamFlags {
+                            hidden: true,
+                            cannot_time_vary: true,
+                            ae_type: Some(LAYER),
+                            ..Default::default()
+                        },
+                    ),
+                    2332 => (
+                        "Create AE Masks",
+                        ParamKind::Button,
+                        ParamFlags {
+                            supervise: true,
+                            std_control_only: true,
+                            cannot_time_vary: true,
+                            cannot_interp: true,
+                            nameless: true,
+                            ae_type: Some(BUTTON),
+                            ..Default::default()
+                        },
+                    ),
+                    2328 => (
+                        "Hidden param",
+                        ParamKind::Button,
+                        ParamFlags {
+                            hidden: true,
+                            cannot_time_vary: true,
+                            cannot_interp: true,
+                            nameless: true,
+                            ae_type: Some(BUTTON),
+                            ..Default::default()
+                        },
+                    ),
+                    _ => {
+                        let pk = match kind {
+                            SLIDER | FIX_SLIDER | FLOAT_SLIDER => {
+                                slider(0., 100., kind == SLIDER, "none")
+                            }
+                            ANGLE => ParamKind::Angle,
+                            CHECKBOX => ParamKind::Checkbox,
+                            COLOR => ParamKind::Color,
+                            POINT => ParamKind::Point,
+                            POINT_3D => ParamKind::Point3d,
+                            POPUP => ParamKind::Popup {
+                                options: vec!["A".into()],
+                            },
+                            LAYER => ParamKind::Layer,
+                            PATH => ParamKind::Path,
+                            ARBITRARY => ParamKind::ArbitraryData,
+                            GROUP_START => ParamKind::GroupStart,
+                            GROUP_END => ParamKind::GroupEnd,
+                            BUTTON | NO_DATA => ParamKind::Button,
+                            _ => ParamKind::Button,
+                        };
+                        (
+                            "",
+                            pk,
+                            ParamFlags {
+                                ae_type: Some(kind),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                };
+                make(id, name, pk, flags)
+            })
+            .collect();
+        // Ensure every Mocha param uses a unique placeholder name only where checked below.
+        for p in &mut params {
+            if p.id == 2323 {
+                p.default = Some(Value::Bytes(Vec::new().into()));
+            }
+        }
+        let def = EffectDef {
+            match_name: "mochaAECC".into(),
+            name: "Mocha AE".into(),
+            category: "Boris FX Mocha".into(),
+            plugin: None,
+            params,
+            thread_safe: true,
+            gpu: false,
+        };
+        let nothing = Interchange::new(crate::format::Generator {
+            name: "test".into(),
+            version: String::new(),
+        });
+        let lookup = |mn: &str| (mn == "mochaAECC").then(|| def.clone());
+        let defs = Definitions::new(&nothing, &lookup);
+        let timing = Timing {
+            base: 25,
+            start: 0.,
+            stretch: 1.,
+            preset: false,
+        };
+        let (_, chunks) = Chunks::effect(
+            &effect,
+            &layer_tree,
+            timing,
+            1,
+            ([1080., 1920., 0.], true),
+            &|_| None,
+            &defs,
+            false,
+        )
+        .unwrap();
+        let top = crate::aep::parse_chunks(&chunks.0, 0).unwrap();
+        let part = top.iter().find(|c| c.is_list(b"parT")).unwrap();
+        let tdgp = top.iter().find(|c| c.is_list(b"tdgp")).unwrap();
+
+        let mut pards = BTreeMap::new();
+        let mut pdnms = BTreeMap::new();
+        let mut current = String::new();
+        for c in &part.children {
+            if c.is(b"tdmn") {
+                current = Fields(c.data).cstr(0, c.data.len());
+            } else if c.is(b"pard") {
+                pards.insert(current.clone(), c.data);
+            } else if c.is(b"pdnm") {
+                pdnms.insert(current.clone(), super::super::super::pard::text(c.data));
+            }
+        }
+
+        let p2323 = pards["mochaAECC-2323"];
+        assert_eq!(u16::from_le_bytes([p2323[56], p2323[57]]), 2323);
+        assert_ne!(u32::from_be_bytes(p2323[4..8].try_into().unwrap()) & 8, 0);
+
+        let p2326 = pards["mochaAECC-2326"];
+        assert_eq!(u16::from_le_bytes([p2326[56], p2326[57]]), 2326);
+        assert_ne!(u32::from_be_bytes(p2326[4..8].try_into().unwrap()) & 8, 0);
+
+        let p2353 = pards["mochaAECC-2353"];
+        assert_eq!(p2353[15], NO_DATA);
+        assert_ne!(u32::from_be_bytes(p2353[4..8].try_into().unwrap()) & 2, 0);
+        assert_eq!(u16::from_be_bytes([p2353[8], p2353[9]]), 117);
+        assert_eq!(u16::from_be_bytes([p2353[10], p2353[11]]), 36);
+        assert_ne!(u32::from_be_bytes(p2353[48..52].try_into().unwrap()) & 2, 0);
+
+        let p2332 = pards["mochaAECC-2332"];
+        assert_eq!(&p2332[16..48], &[0; 32]);
+        assert_eq!(p2332[58], 0);
+        assert_ne!(u32::from_be_bytes(p2332[4..8].try_into().unwrap()) & 4, 0);
+        assert_ne!(u32::from_be_bytes(p2332[48..52].try_into().unwrap()) & 4, 0);
+        assert_eq!(pdnms["mochaAECC-2332"], "Create AE Masks");
+
+        let p2328 = pards["mochaAECC-2328"];
+        assert_eq!(&p2328[16..48], &[0; 32]);
+        assert_eq!(p2328[58], 0);
+        assert_eq!(pdnms["mochaAECC-2328"], "Hidden param");
+
+        let mut tdsbs = BTreeMap::new();
+        let mut arbs = BTreeMap::new();
+        current.clear();
+        for c in &tdgp.children {
+            if c.is(b"tdmn") {
+                current = Fields(c.data).cstr(0, c.data.len());
+            } else if c.is_list(b"tdbs") {
+                if let Some(b) = c.child(b"tdsb") {
+                    tdsbs.insert(
+                        current.clone(),
+                        u32::from_be_bytes(b.data.try_into().unwrap()),
+                    );
+                }
+            } else if c.is_list(b"aRbs") {
+                let count = c.children.iter().filter(|n| n.is(b"aRbp")).count();
+                arbs.insert(current.clone(), count);
+            }
+        }
+        assert_eq!(tdsbs["mochaAECC-2323"], 3);
+        assert_eq!(tdsbs["mochaAECC-2326"], 3);
+        assert_eq!(tdsbs["mochaAECC-2362"], 3);
+        assert_eq!(tdsbs["mochaAECC-2328"], 3);
+        assert_eq!(tdsbs["mochaAECC-2353"], 1);
+        assert_eq!(tdsbs["mochaAECC-2332"], 1);
+        assert_eq!(arbs["mochaAECC-2323"], 1);
+        assert_eq!(arbs["mochaAECC-2326"], 0);
+        assert!(keeps_imported_part("mochaAECC"));
+        assert!(!keeps_imported_part("ADBE Fill"));
     }
 }

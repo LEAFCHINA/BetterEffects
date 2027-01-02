@@ -266,7 +266,7 @@ pub(crate) fn check_command(
     }
     // Nor can a generic attribute command write an Asset's file reference
     // (`file:original` …): that would point footage at any path.
-    if let Some(attr) = file_attr(params) {
+    if let Some(attr) = blocked_attr(id, params) {
         if attr.starts_with("extension:") {
             return Err("private extension data".into());
         }
@@ -277,27 +277,56 @@ pub(crate) fn check_command(
     Ok(())
 }
 
+fn is_blocked_attr(name: &str) -> bool {
+    name.starts_with("file:") || name.starts_with("extension:")
+}
+
+fn file_attr_entry<'a>(key: &str, value: &'a Json) -> Option<&'a str> {
+    match (key, value) {
+        ("attr", Json::String(name)) if is_blocked_attr(name) => Some(name.as_str()),
+        ("attrs", Json::Array(names)) => names
+            .iter()
+            .find_map(|n| n.as_str().filter(|n| is_blocked_attr(n)))
+            .or_else(|| file_attr(value)),
+        ("attrs", Json::Object(attrs)) => attrs
+            .keys()
+            .find(|n| is_blocked_attr(n))
+            .map(String::as_str)
+            .or_else(|| file_attr(value)),
+        _ => file_attr(value),
+    }
+}
+
+/// Checks `attr.set_many` without recursing into each edit's `value` payload,
+/// which can contain thousands of Bezier coordinate arrays.
+fn blocked_attr<'a>(id: &str, params: &'a Json) -> Option<&'a str> {
+    if id == "attr.set_many"
+        && let Json::Object(map) = params
+        && let Some(Json::Array(edits)) = map.get("edits")
+    {
+        return map
+            .iter()
+            .filter(|(k, _)| k.as_str() != "edits")
+            .find_map(|(k, v)| file_attr_entry(k, v))
+            .or_else(|| {
+                edits.iter().find_map(|edit| match edit {
+                    Json::Object(fields) => fields
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "value")
+                        .find_map(|(k, v)| file_attr_entry(k, v)),
+                    other => file_attr(other),
+                })
+            });
+    }
+    file_attr(params)
+}
+
 /// The first attribute in the `file:` namespace (an Asset's file reference,
 /// `bae_model::asset::file`) that command `params` name: an `attr` string, an
 /// `attrs` list, or the keys of an `attrs` map, at any depth.
 fn file_attr(params: &Json) -> Option<&str> {
-    let file = |name: &str| name.starts_with("file:") || name.starts_with("extension:");
     match params {
-        Json::Object(map) => map
-            .iter()
-            .find_map(|(key, value)| match (key.as_str(), value) {
-                ("attr", Json::String(name)) if file(name) => Some(name.as_str()),
-                ("attrs", Json::Array(names)) => names
-                    .iter()
-                    .find_map(|n| n.as_str().filter(|n| file(n)))
-                    .or_else(|| file_attr(value)),
-                ("attrs", Json::Object(attrs)) => attrs
-                    .keys()
-                    .find(|n| file(n))
-                    .map(String::as_str)
-                    .or_else(|| file_attr(value)),
-                _ => file_attr(value),
-            }),
+        Json::Object(map) => map.iter().find_map(|(k, v)| file_attr_entry(k, v)),
         Json::Array(items) => items.iter().find_map(file_attr),
         _ => None,
     }
@@ -1160,10 +1189,68 @@ impl RunState<'_, '_, '_> {
         })
     }
 
-    fn prop(&self, path: &PrimPath, attr: &str, asked: &crate::lists::Asked) -> R {
+    fn require_prop_view(&self, path: &PrimPath) -> Result<(), String> {
         let stage = self.stage();
         // A layer's style values before it has styles: AE's are there all
         // the same, unanimated.
+        let styles = path.name() == layer_styles::PRIM;
+        if !(styles && path.parent().is_some_and(|l| query::is_layer(stage, &l))) {
+            view(stage, path)?;
+        }
+        Ok(())
+    }
+
+    /// 1-based index of the keyframe closest to comp time `t` (ties pick the
+    /// earlier key in `spec.keyframes`), `null` when empty, `0` for non-finite `t`.
+    fn nearest_key(&self, path: &PrimPath, spec: Option<&AttrSpec>, t: Option<f64>) -> Json {
+        let stage = self.stage();
+        let Some(spec) = spec.filter(|s| !s.keyframes.is_empty()) else {
+            return Json::Null;
+        };
+        let Some(t) = t.filter(|t| t.is_finite()) else {
+            return json!(0);
+        };
+        let kt = self.key_time(path, t);
+        let prev = spec.keyframes.range(..=kt).next_back().map(|(k, _)| *k);
+        let next = spec.keyframes.range(kt..).next().map(|(k, _)| *k);
+        let chosen = match (prev, next) {
+            (Some(p), Some(n)) if p != n => {
+                let dp = (secs(query::to_comp_time(stage, path, p)) - t).abs();
+                let dn = (secs(query::to_comp_time(stage, path, n)) - t).abs();
+                if dp <= dn { p } else { n }
+            }
+            (Some(p), _) => p,
+            (None, Some(n)) => n,
+            (None, None) => return Json::Null,
+        };
+        json!(spec.keyframes.range(..=chosen).count())
+    }
+
+    /// Comp-time seconds for the requested slice of keyframes without reading values.
+    fn key_times(
+        &self,
+        path: &PrimPath,
+        spec: Option<&AttrSpec>,
+        asked: &crate::lists::Asked,
+    ) -> Json {
+        let stage = self.stage();
+        let Some(spec) = spec.filter(|s| !s.keyframes.is_empty()) else {
+            return json!({ "at": 0, "length": 0, "rows": [] });
+        };
+        let length = spec.keyframes.len();
+        let at = asked.at.min(length);
+        let rows: Vec<f64> = spec
+            .keyframes
+            .keys()
+            .skip(at)
+            .take(asked.count)
+            .map(|t| secs(query::to_comp_time(stage, path, *t)))
+            .collect();
+        json!({ "at": at, "length": length, "rows": rows })
+    }
+
+    fn prop(&self, path: &PrimPath, attr: &str, asked: &crate::lists::Asked) -> R {
+        let stage = self.stage();
         let styles = path.name() == layer_styles::PRIM;
         let counts = !(styles && path.parent().is_some_and(|l| query::is_layer(stage, &l)))
             && bae_anim::schema::integer_slider(&view(stage, path)?, attr);
@@ -1256,6 +1343,158 @@ impl RunState<'_, '_, '_> {
         hides && query::is_layer(stage, path)
     }
 
+    fn convert_script_value(
+        &self,
+        path: &PrimPath,
+        attr: &str,
+        template: Option<&Value>,
+        conv: Option<Conv>,
+        value: &Json,
+    ) -> Result<Value, String> {
+        // (The depth of a layer's Scale of two numbers is 100 %, AE. A shape group's has none.)
+        let deep = match (value.as_array().map(Vec::as_slice), template) {
+            (Some([x, y]), Some(Value::Vec3(_))) if attr == "transform:scale" => {
+                Some(json!([x, y, 100]))
+            }
+            _ => None,
+        };
+        let value = deep.as_ref().unwrap_or(value);
+        match conv {
+            Some(conv @ Conv::Sides) => conv
+                .import(&from_js(template, value)?)
+                .ok_or_else(|| "expected two numbers".into()),
+            // AE's menu number or 0/1.
+            Some(conv) => {
+                let n = value
+                    .as_f64()
+                    .or_else(|| value.as_bool().map(|b| f64::from(u8::from(b))))
+                    .ok_or("expected a number")?;
+                conv.import(&Value::Float(n))
+                    .ok_or_else(|| format!("{n} is not a value of this property"))
+            }
+            None => Ok(without_depth(
+                self.stage(),
+                path,
+                attr,
+                from_js(template, value)?,
+            )),
+        }
+    }
+
+    /// Batched `setValuesAtTimes` chunk: samples the template once and writes
+    /// through `attr.set_many` with `exact: true`, preserving prefix-write
+    /// semantics on the first failing element.
+    fn set_many(&mut self, args: &Json) -> R {
+        let path = path(args, "path")?;
+        let attr = string(args, "attr")?;
+        let times = arg(args, "times")?
+            .as_array()
+            .ok_or("`times` is not an array")?;
+        let values = arg(args, "values")?
+            .as_array()
+            .ok_or("`values` is not an array")?;
+        let first_hears = args
+            .get("firstHears")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        if times.len() != values.len() {
+            return Err("`times` and `values` must have the same length".into());
+        }
+        if times.is_empty() {
+            return Ok(json!({}));
+        }
+        view(self.stage(), &path)?;
+        if self.hides(&path, &attr) {
+            return Err(
+                "After Effects error: Can not “set value at times” with this property, because the property or a parent property is hidden."
+                    .into(),
+            );
+        }
+        let fallback_now = self.now(&path);
+        let time_at = |raw: &Json| raw.as_f64().unwrap_or(fallback_now);
+        let first_t = time_at(&times[0]);
+        let per_item = self.is_layer_param(&path, &attr) || self.is_path_param(&path, &attr);
+        let template = (!per_item)
+            .then(|| self.sample(&path, &attr, first_t))
+            .flatten();
+        if per_item || matches!(template, Some(Value::TextDocument(_))) {
+            for (i, (raw_t, raw_v)) in times.iter().zip(values.iter()).enumerate() {
+                let one = json!({
+                    "path": path,
+                    "attr": attr,
+                    "time": raw_t,
+                    "value": raw_v,
+                    "key": true,
+                    "untold": !first_hears || i > 0,
+                });
+                if let Err(error) = self.set(&one) {
+                    return Ok(json!({ "failedAt": i, "error": error }));
+                }
+            }
+            return Ok(json!({}));
+        }
+        let animated =
+            query::attr_spec(self.stage(), &path, &attr).is_some_and(|s| s.is_animated());
+        let conv = ae_conv(self.stage(), &path, &attr);
+        let mut edits = Vec::with_capacity(times.len());
+        let mut first_kt = Time::ZERO;
+        let mut failed: Option<(usize, String)> = None;
+        for (i, (raw_t, raw_v)) in times.iter().zip(values.iter()).enumerate() {
+            let kt = self.key_time(&path, time_at(raw_t));
+            if i == 0 {
+                first_kt = kt;
+            }
+            match self.convert_script_value(&path, &attr, template.as_ref(), conv, raw_v) {
+                Ok(v) => edits.push(json!({
+                    "path": path,
+                    "attr": attr,
+                    "time": kt,
+                    "value": v,
+                })),
+                Err(error) => {
+                    failed = Some((i, error));
+                    break;
+                }
+            }
+        }
+        if !edits.is_empty() {
+            if animated {
+                self.invoke("attr.set_many", json!({ "edits": edits, "exact": true }))?;
+            } else {
+                let first = edits.remove(0);
+                self.invoke(
+                    "attr.set_at",
+                    json!({
+                        "path": path,
+                        "attr": attr,
+                        "time": first_kt,
+                        "value": first["value"],
+                        "exact": true,
+                    }),
+                )?;
+                self.invoke(
+                    "attr.set_animated",
+                    json!({
+                        "path": path,
+                        "attr": attr,
+                        "animated": true,
+                        "time": first_kt,
+                    }),
+                )?;
+                if !edits.is_empty() {
+                    self.invoke("attr.set_many", json!({ "edits": edits, "exact": true }))?;
+                }
+            }
+            if first_hears {
+                self.plugin_hears(&path, &attr, first_t)?;
+            }
+        }
+        if let Some((i, error)) = failed {
+            return Ok(json!({ "failedAt": i, "error": error }));
+        }
+        Ok(json!({}))
+    }
+
     /// `setValue` (`key` false) or `setValueAtTime` (`key` true).
     fn set(&mut self, args: &Json) -> R {
         let path = path(args, "path")?;
@@ -1344,34 +1583,8 @@ impl RunState<'_, '_, '_> {
             }
         } else {
             let template = self.sample(&path, &attr, t);
-            // (The depth of a layer's Scale of two numbers is 100 %, AE. A shape group's has none.)
-            let deep = match (value.as_array().map(Vec::as_slice), &template) {
-                (Some([x, y]), Some(Value::Vec3(_))) if attr == "transform:scale" => {
-                    Some(json!([x, y, 100]))
-                }
-                _ => None,
-            };
-            let value = deep.as_ref().unwrap_or(value);
-            let v = match ae_conv(self.stage(), &path, &attr) {
-                Some(conv @ Conv::Sides) => conv
-                    .import(&from_js(template.as_ref(), value)?)
-                    .ok_or("expected two numbers")?,
-                // AE's menu number or 0/1.
-                Some(conv) => {
-                    let n = value
-                        .as_f64()
-                        .or_else(|| value.as_bool().map(|b| f64::from(u8::from(b))))
-                        .ok_or("expected a number")?;
-                    conv.import(&Value::Float(n))
-                        .ok_or_else(|| format!("{n} is not a value of this property"))?
-                }
-                None => without_depth(
-                    self.stage(),
-                    &path,
-                    &attr,
-                    from_js(template.as_ref(), value)?,
-                ),
-            };
+            let conv = ae_conv(self.stage(), &path, &attr);
+            let v = self.convert_script_value(&path, &attr, template.as_ref(), conv, value)?;
             self.invoke(
                 "attr.set_at",
                 json!({ "path": path, "attr": attr, "time": kt, "value": v, "exact": true }),
@@ -2687,6 +2900,19 @@ fn answer(s: &mut RunState<'_, '_, '_>, method: &str, args: &Json) -> R {
             let spec = query::attr_spec(s.stage(), &path, &attr);
             Ok(s.keyframes(&path, &attr, spec, &asked(args)))
         }
+        "keyTimes" => {
+            let (path, attr) = (path(args, "path")?, string(args, "attr")?);
+            s.require_prop_view(&path)?;
+            let spec = query::attr_spec(s.stage(), &path, &attr);
+            Ok(s.key_times(&path, spec, &asked(args)))
+        }
+        "nearestKey" => {
+            let (path, attr) = (path(args, "path")?, string(args, "attr")?);
+            s.require_prop_view(&path)?;
+            let spec = query::attr_spec(s.stage(), &path, &attr);
+            let t = args.get("time").and_then(Json::as_f64);
+            Ok(s.nearest_key(&path, spec, t))
+        }
         // How much of its layer a layer parameter reads: the menu beside it.
         "layerSource" => {
             use bae_model::effect::{LAYER_STAGES, layer_stage_id, param_attr};
@@ -2927,6 +3153,7 @@ fn answer(s: &mut RunState<'_, '_, '_>, method: &str, args: &Json) -> R {
             }))
         }
         "set" => s.set(args),
+        "setMany" => s.set_many(args),
         "hidden" => Ok(json!(s.hides(&path(args, "path")?, &string(args, "attr")?))),
         // After several values at once (`setValuesAtTimes`), at the comp's time.
         "pluginHears" => {
@@ -3312,5 +3539,80 @@ fn answer(s: &mut RunState<'_, '_, '_>, method: &str, args: &Json) -> R {
             Ok(out)
         }
         other => Err(format!("unknown host method `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_attr_checks_set_many_without_scanning_values() {
+        assert_eq!(
+            blocked_attr(
+                "attr.set_many",
+                &json!({ "attr": "file:original", "edits": [] })
+            ),
+            Some("file:original")
+        );
+        assert_eq!(
+            blocked_attr(
+                "attr.set_many",
+                &json!({
+                    "edits": [
+                        { "path": "/a", "attr": "path", "time": 0, "value": { "vertices": [[0, 0]] } },
+                        { "path": "/b", "attr": "file:proxy", "time": 1, "value": "x" }
+                    ]
+                })
+            ),
+            Some("file:proxy")
+        );
+        assert_eq!(
+            blocked_attr(
+                "attr.set_many",
+                &json!({
+                    "edits": [
+                        { "path": "/a", "attr": "extension:secret", "time": 0, "value": 1 }
+                    ]
+                })
+            ),
+            Some("extension:secret")
+        );
+        assert_eq!(
+            blocked_attr(
+                "attr.set_many",
+                &json!({
+                    "edits": [
+                        { "path": "/a", "attrs": ["ok", "file:original"], "time": 0, "value": 1 }
+                    ]
+                })
+            ),
+            Some("file:original")
+        );
+        assert_eq!(
+            blocked_attr(
+                "attr.set_many",
+                &json!({
+                    "edits": [
+                        { "path": "/a", "attrs": { "file:original": "x" }, "time": 0, "value": 1 }
+                    ]
+                })
+            ),
+            Some("file:original")
+        );
+        // Decoy inside `value` is ignored on `attr.set_many` (no recursion into value payloads).
+        let decoy = json!({
+            "edits": [
+                {
+                    "path": "/a",
+                    "attr": "path",
+                    "time": 0,
+                    "value": { "attr": "file:original" }
+                }
+            ]
+        });
+        assert_eq!(blocked_attr("attr.set_many", &decoy), None);
+        // Other commands still scan recursively.
+        assert_eq!(blocked_attr("other.cmd", &decoy), Some("file:original"));
     }
 }

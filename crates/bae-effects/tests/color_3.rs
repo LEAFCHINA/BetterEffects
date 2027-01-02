@@ -1057,3 +1057,94 @@ fn camera_input_lut_matches_the_same_cube_chosen_by_hand() {
     assert!(bae_effects::LumetriLut::Input.missing_preset(6));
     assert!(!bae_effects::LumetriLut::Input.missing_preset(5));
 }
+
+#[test]
+fn lumetri_embedded_itx3_renders_respects_none_and_explicit_override() {
+    let Some(gpu) = context() else { return };
+    let rect = IRect::new(0, 0, 16, 12);
+    let input = test_image(rect);
+
+    // 2x2x2 ITX3 LUT swapping R and G channels (R-fastest order).
+    let mut itx3 = Vec::with_capacity(40 + 8 * 12);
+    itx3.extend_from_slice(b"ITX3");
+    itx3.extend_from_slice(&2u32.to_le_bytes());
+    itx3.extend_from_slice(&3u32.to_le_bytes());
+    itx3.extend_from_slice(&0u32.to_le_bytes());
+    for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+        itx3.extend_from_slice(&v.to_le_bytes());
+    }
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                for v in [g as f32, r as f32, b as f32] {
+                    itx3.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut blob = vec![0x42u8; 16];
+    blob.extend_from_slice(&(itx3.len() as u32).to_le_bytes());
+    blob.extend_from_slice(&itx3);
+
+    let itx_tx = bae_color::lutfile::from_embedded(&itx3).unwrap();
+    let expected_itx = input.map(|mut px| {
+        itx_tx.apply_premultiplied(std::slice::from_mut(&mut px));
+        px
+    });
+    assert!(max_diff(&expected_itx, &input, rect).0 > 0.01);
+
+    let apply = |params| {
+        run(
+            &gpu,
+            Rgba32Float,
+            builtin("ADBE Lumetri"),
+            params,
+            &input,
+            rect,
+            1.,
+        )
+    };
+
+    // param:0005=2 + param:0098 renders the embedded ITX3 LUT on GPU.
+    let from_98 = apply(vec![
+        (5, Value::Int(2)),
+        (98, Value::Bytes(blob.clone().into())),
+    ]);
+    assert!(max_diff(&from_98, &input, rect).0 > 0.01);
+    assert_close(
+        &from_98,
+        &expected_itx,
+        rect,
+        0.0001,
+        "embedded ITX3 via param:0098",
+    );
+
+    // param:0005=1 (None) suppresses param:0098 completely.
+    let off = apply(vec![
+        (5, Value::Int(1)),
+        (98, Value::Bytes(blob.clone().into())),
+    ]);
+    assert_close(&off, &input, rect, 0.0001, "param:0098 ignored when None");
+
+    // Explicit param:0125 overrides param:0098.
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../bae-color/tests/data/ocio/curve1d.cube");
+    let explicit_bytes = bae_color::lutfile::embed(&file).unwrap();
+    let explicit_tx = bae_color::lutfile::from_embedded(&explicit_bytes).unwrap();
+    let expected_explicit = input.map(|mut px| {
+        explicit_tx.apply_premultiplied(std::slice::from_mut(&mut px));
+        px
+    });
+    let overridden = apply(vec![
+        (5, Value::Int(2)),
+        (98, Value::Bytes(blob.into())),
+        (125, Value::Bytes(explicit_bytes.into())),
+    ]);
+    assert_close(
+        &overridden,
+        &expected_explicit,
+        rect,
+        0.0001,
+        "explicit param:0125 overrides param:0098",
+    );
+}

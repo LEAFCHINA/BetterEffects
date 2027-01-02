@@ -75,6 +75,29 @@ pub(crate) use overlay::{mask_color, mask_matrix, path_shapes};
 pub(crate) use puppet_tool::record_options_ui as puppet_record_options_ui;
 pub(crate) use transform::nudge_layers;
 
+/// Keep the geometry from a queued command until the stage catches up.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingPreview {
+    revision: u64,
+    until: std::time::Instant,
+}
+
+impl PendingPreview {
+    fn new(stage: &bae_model::Stage, ui: &Ui) -> Self {
+        // A rejected command or a no-op may never advance the revision.
+        let lifetime = std::time::Duration::from_millis(200);
+        ui.ctx().request_repaint_after(lifetime);
+        Self {
+            revision: stage.revision(),
+            until: std::time::Instant::now() + lifetime,
+        }
+    }
+
+    fn active(&self, stage: &bae_model::Stage) -> bool {
+        stage.revision() <= self.revision && std::time::Instant::now() < self.until
+    }
+}
+
 /// The magnification popup (AE 26): `(magnification, label)`.
 pub(crate) const MAGNIFICATIONS: [(f32, &str); 14] = [
     (0.015625, "1.5%"),
@@ -682,6 +705,42 @@ impl CompositionViewer {
             .filter(|_| self.locked)
             .and_then(|p| query::comp_info(stage, p))
             .or_else(|| common::active_comp(stage, session))
+    }
+
+    /// Render the optional BAE Raid viewer overlay and return whether it consumed Escape.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_raid_overlay(
+        &self,
+        ui: &mut Ui,
+        cx: &mut PanelContext<'_>,
+        area: Rect,
+        view: &View,
+        info: &CompInfo,
+        time: Time,
+        follow_bar_height: f32,
+        axes_shown: bool,
+    ) -> bool {
+        bae_raid_ui::set_viewer_axes_inset(ui, cx.panel.as_str(), axes_shown);
+        let mapping = bae_raid_ui::ViewMapping {
+            origin: view.origin,
+            scale: view.scale,
+            aspect: view.aspect,
+        };
+        let comp_ae_id = cx
+            .stage
+            .ae_id(&info.path)
+            .and_then(|id| i32::try_from(id).ok());
+        bae_raid_ui::viewer_overlay(
+            ui,
+            cx,
+            area,
+            &mapping,
+            &info.path,
+            comp_ae_id,
+            time.flicks(),
+            info.frame_rate.as_f64(),
+            follow_bar_height,
+        )
     }
 
     fn paint_guides(
@@ -1390,6 +1449,8 @@ impl Panel for CompositionViewer {
     fn ui(&mut self, ui: &mut Ui, cx: &mut PanelContext<'_>) {
         let session = common::session(cx.resources);
         common::sync_session(cx, &session);
+        self.select.sync_pending(cx.stage);
+        self.pen.sync_pending(cx.stage);
         self.select.check_capture(ui, &session);
         if let Some((safe, grid)) = self.restore.take() {
             let mut s = session.lock();
@@ -1512,6 +1573,10 @@ impl Panel for CompositionViewer {
         let resp = ui
             .allocate_rect(area, Sense::click_and_drag())
             .labeled(egui::WidgetType::Image, tr("Composition"));
+        let raid_wheel_active = bae_raid_ui::is_ping_wheel_active(ui, cx.resources);
+        let raid_overlay_hit =
+            bae_raid_ui::is_viewer_overlay_capturing(ui, cx.resources, cx.panel.as_str(), area);
+        let raid_blocked = raid_wheel_active || (!resp.dragged() && raid_overlay_hit);
         if !fullscreen {
             navigator::bar(ui, cx, &session, nav);
         }
@@ -1542,6 +1607,25 @@ impl Panel for CompositionViewer {
             self.pan = Vec2::ZERO;
             cx.grow_window(want - area.size());
         }
+        let pending_viewport = {
+            let mut s = session.lock();
+            if s.pending_viewport
+                .as_ref()
+                .is_some_and(|pv| pv.comp == info.path)
+            {
+                s.pending_viewport.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pv) = pending_viewport {
+            if let Some(z) = pv.zoom {
+                self.zoom = Some(z.clamp(0.02, 32.0));
+            }
+            let (v, _) = self.view(area, &info, ppp);
+            let target = v.to_screen(DVec2::new(pv.pos[0], pv.pos[1]));
+            self.pan += area.center() - target;
+        }
         // Double-clicking the Hand / Zoom tool buttons.
         let request = crate::tools::shared(cx.resources)
             .lock()
@@ -1567,10 +1651,11 @@ impl Panel for CompositionViewer {
         let mut dolly_notches = 0.0;
         let pinch = touch_pinch(&resp);
         if let Some(touch) = pinch {
-            if touch.zoom_delta != 1.0 {
+            if !raid_blocked && touch.zoom_delta != 1.0 {
                 self.zoom_by(touch.zoom_delta, Some(touch.center_pos), area, &info, ppp);
             }
-        } else if let Some(pointer) = wheel_pos(ui, &resp, area)
+        } else if !raid_blocked
+            && let Some(pointer) = wheel_pos(ui, &resp, area)
             && self.shape.is_none()
         {
             let m = Magnification::of(cx.resources);
@@ -1604,7 +1689,8 @@ impl Panel for CompositionViewer {
         }
         // With a camera tool these drags pan and dolly the camera.
         let selected_tool = crate::tools::shared(cx.resources).lock().current();
-        let alt_drag = self.prefs.alt_camera_navigation
+        let alt_drag = !raid_blocked
+            && self.prefs.alt_camera_navigation
             && resp.dragged()
             && ui.input(|i| i.modifiers.alt && !i.key_down(egui::Key::Space))
             && self.has_3d_layers(cx.stage, &info.path);
@@ -1618,6 +1704,7 @@ impl Panel for CompositionViewer {
             || resp.dragged_by(egui::PointerButton::Secondary))
             && !camera_tool.is_camera()
             && !navigating
+            && !raid_blocked
         {
             self.pan += hand_pan(ui, resp.drag_delta());
         }
@@ -1797,7 +1884,9 @@ impl Panel for CompositionViewer {
         // A press stops playing, so the tool gets it (the viewer has no tools
         // while playing: the first click with the Type tool did nothing but
         // stop), and so does the Timeline asking to edit a layer's text.
-        let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+        let pressed = !raid_blocked
+            && resp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed());
         // Space held over the viewer is the Hand tool until released (AE-UI-307), except
         // while drawing a shape (Space moves it).
         let space = ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().text_edit_focused();
@@ -1844,7 +1933,7 @@ impl Panel for CompositionViewer {
             ui.ctx().request_repaint();
         }
         // (Not where the picture is moved with Space: the preview goes on.)
-        let used = pressed || resp.dragged() || resp.clicked();
+        let used = !raid_blocked && (pressed || resp.dragged() || resp.clicked());
         if used && !self.space_press
             || crate::tools::shared(cx.resources)
                 .lock()
@@ -2133,7 +2222,7 @@ impl Panel for CompositionViewer {
                 return;
             }
             // The tools wait for the end of it; the pointer stays theirs.
-            if resp.hovered() {
+            if !raid_blocked && resp.hovered() {
                 let dragging = self.space_press && resp.dragged();
                 let tool = match self.space_hold.is_some() || dragging {
                     true => Tool::Hand,
@@ -2176,22 +2265,34 @@ impl Panel for CompositionViewer {
                 }
                 label
             };
+            self.banner.ui(ui, cx, &session, area);
+            crate::tracker::camera::banner(ui, cx, area);
+            let follow_bar_height = crate::presence::follow_bar(ui, cx, area);
+            let fps_top = follow_bar_height
+                + if bae_raid_ui::viewer_hud_mode(cx.resources, false).offsets_top_right_fps() {
+                    40.0
+                } else {
+                    8.0
+                };
             painter.text(
-                area.right_top() + vec2(-8., 8.),
+                area.right_top() + vec2(-8., fps_top),
                 Align2::RIGHT_TOP,
                 label,
                 theme::body(),
                 color::TEXT_STRONG,
             );
-            self.banner.ui(ui, cx, &session, area);
-            crate::tracker::camera::banner(ui, cx, area);
-            crate::presence::follow_bar(ui, cx, area);
+            let raid_esc_taken =
+                self.paint_raid_overlay(ui, cx, area, &view, &info, time, follow_bar_height, false);
+            self.esc_taken = raid_esc_taken
+                || bae_raid_ui::wants_escape(cx.resources)
+                || ui.ctx().text_edit_focused()
+                || egui::Popup::is_any_open(ui.ctx());
             bar::bottom_bar(ui, cx, bar, self, &info, time, mag, &session, None);
             return;
         }
 
         let snapping = crate::tools::shared(cx.resources).lock().options.snapping;
-        self.select.follow(ui, &resp, snapping, &view);
+        self.select.follow(ui, &resp, snapping, &view, &session);
         // Evaluate, with the value a panel drag has reached (live, uncommitted);
         // sampleImage reads the pixels the GPU preview reads back.
         // What is dragged here is among those values where expressions follow it.
@@ -2308,26 +2409,29 @@ impl Panel for CompositionViewer {
         }
         // The 3D view: 3D layers are seen through its camera.
         let size = DVec2::new(f64::from(info.width), f64::from(info.height));
-        let dragged =
-            if camera_tool.is_camera() || self.camera_drag.is_some() || dolly_notches != 0.0 {
-                camera_tool::frame(
-                    &mut self.camera_drag,
-                    &resp,
-                    ui,
-                    cx,
-                    &session,
-                    &info.path,
-                    &comp,
-                    size,
-                    &view,
-                    camera_tool,
-                    time,
-                    dolly_notches,
-                    self.prefs.reverse_dolly_drag,
-                )
-            } else {
-                None
-            };
+        let dragged = if !raid_wheel_active
+            && ((camera_tool.is_camera() && !raid_blocked)
+                || self.camera_drag.is_some()
+                || dolly_notches != 0.0)
+        {
+            camera_tool::frame(
+                &mut self.camera_drag,
+                &resp,
+                ui,
+                cx,
+                &session,
+                &info.path,
+                &comp,
+                size,
+                &view,
+                camera_tool,
+                time,
+                dolly_notches,
+                self.prefs.reverse_dolly_drag,
+            )
+        } else {
+            None
+        };
         let preview_camera = dragged.or_else(|| {
             session.lock().views3d.get(&info.path).and_then(|v| {
                 let kept = comp.default_camera.as_ref();
@@ -2832,9 +2936,9 @@ impl Panel for CompositionViewer {
         }
 
         // View Options' masks and the bar's Toggle Mask and Shape Path Visibility.
-        if controls.masks && opts.paths && key_view != select_tool::KeyView::Layers {
-            overlay::masks(&painter, cx.stage, &comp, &view, &selected);
-        }
+        // Reserve the original z-order. A tool can begin a drag later this frame.
+        let mask_slot = (controls.masks && opts.paths && key_view != select_tool::KeyView::Layers)
+            .then(|| painter.add(egui::Shape::Noop));
         particle_guides::paint(
             &clip,
             cx.stage,
@@ -2869,9 +2973,21 @@ impl Panel for CompositionViewer {
 
         // Interaction by tool.
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        // Consume Escape for the topmost Raid overlay before viewer tools act on it.
+        let raid_pre_esc = bae_raid_ui::handle_escape(ui, cx.resources);
+        // Inert response blocks new pointer/click/drag tool entries while over Raid overlays
+        // without suppressing tool overlay painting.
+        let raid_inert = raid_blocked
+            .then(|| ui.interact(Rect::NOTHING, resp.id.with("raid_inert"), Sense::hover()));
+        let tool_resp = raid_inert.as_ref().unwrap_or(&resp);
         // Region of interest on without a region: a drag draws it, with any
-        // tool (the tools wait).
-        let roi_busy = self.roi_frame(ui, &resp, &view, &painter, &info);
+        // tool (the tools wait). Keep raw `resp` only to finish an active ROI drag.
+        let roi_resp = if self.roi_draw.is_some() {
+            &resp
+        } else {
+            tool_resp
+        };
+        let roi_busy = self.roi_frame(ui, roi_resp, &view, &painter, &info);
         // A project that may only be read: the tools that change layers
         // pan the view instead, so nothing is dragged (`bae_ui::read_only`).
         let read_only =
@@ -2884,8 +3000,8 @@ impl Panel for CompositionViewer {
         if read_only
             && match tool {
                 Tool::Hand => false,
-                Tool::Selection => bae_ui::clicks::double_clicked(&resp),
-                _ => resp.clicked(),
+                Tool::Selection => bae_ui::clicks::double_clicked(tool_resp),
+                _ => tool_resp.clicked(),
             }
         {
             bae_ui::read_only::refused(ui);
@@ -2902,8 +3018,14 @@ impl Panel for CompositionViewer {
             if !shown {
                 return false;
             }
-            let paths =
-                overlay::editable_paths(cx.stage, &comp, &selected, Some(self.prefs), Some(&view));
+            let paths = overlay::editable_paths_with_preview(
+                cx.stage,
+                &comp,
+                &selected,
+                Some(self.prefs),
+                Some(&view),
+                &self.select.editable_previews(),
+            );
             resp.hover_pos()
                 .and_then(|pos| overlay::hit(&paths, &view, pos))
                 .is_some()
@@ -2932,11 +3054,11 @@ impl Panel for CompositionViewer {
         // (once a session); a double-click opens the layer (below). AE lets the
         // later drags pass in silence; here they open the layer and say so.
         if effective.is_layer_paint() {
-            if resp.clicked_by(egui::PointerButton::Primary) {
+            if !raid_blocked && resp.clicked_by(egui::PointerButton::Primary) {
                 let hit =
                     pointer.and_then(|pos| select_tool::hit_layer(cx.stage, &comp, &view, pos));
                 session.lock().selected_layers = hit.into_iter().collect();
-            } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            } else if !raid_blocked && resp.drag_started_by(egui::PointerButton::Primary) {
                 let hit = ui
                     .input(|i| i.pointer.press_origin())
                     .and_then(|pos| select_tool::hit_layer(cx.stage, &comp, &view, pos))
@@ -2952,7 +3074,7 @@ impl Panel for CompositionViewer {
                 crate::layer_panel::open_for_painting(cx, &session, hit.as_ref());
             }
         }
-        if bae_ui::clicks::double_clicked(&resp)
+        if bae_ui::clicks::double_clicked(tool_resp)
             && effective.is_layer_paint()
             && crate::prefs::current(cx.resources)
                 .bool("composition.double_click_paint_roto_opens_layer")
@@ -2968,7 +3090,7 @@ impl Panel for CompositionViewer {
                 effective,
             );
         }
-        if hand && resp.drag_started_by(egui::PointerButton::Primary) {
+        if hand && tool_resp.drag_started_by(egui::PointerButton::Primary) {
             self.panning = true;
         }
         if self.panning {
@@ -2980,7 +3102,7 @@ impl Panel for CompositionViewer {
             }
         }
         if effective == Tool::Zoom
-            && resp.clicked_by(egui::PointerButton::Primary)
+            && tool_resp.clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = pointer
         {
             let out = ui.input(|i| i.modifiers.alt);
@@ -2989,7 +3111,7 @@ impl Panel for CompositionViewer {
         // AE: a Zoom tool drag zooms to the area dragged around.
         if effective != Tool::Zoom {
             self.zoom_drag = None;
-        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+        } else if tool_resp.drag_started_by(egui::PointerButton::Primary) {
             self.zoom_drag = ui.input(|i| i.pointer.press_origin());
         }
         if let Some(o) = self.zoom_drag {
@@ -3009,7 +3131,7 @@ impl Panel for CompositionViewer {
             shape_tool::frame(
                 &mut self.shape,
                 ui,
-                &resp,
+                tool_resp,
                 cx,
                 &session,
                 &info,
@@ -3031,7 +3153,7 @@ impl Panel for CompositionViewer {
         feather_tool::frame(
             &mut self.feather,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &info,
@@ -3044,7 +3166,7 @@ impl Panel for CompositionViewer {
         let type_cursor = type_tool::frame(
             &mut self.type_tool,
             ui,
-            &resp,
+            tool_resp,
             area,
             cx,
             &session,
@@ -3056,13 +3178,13 @@ impl Panel for CompositionViewer {
         );
         // Effect point controls: a press on a crosshair is theirs.
         let tracks = self.camera_tracks.frame(
-            ui, &resp, cx, &session, &comp, &view, time, &painter, effective,
+            ui, tool_resp, cx, &session, &comp, &view, time, &painter, effective,
         );
         let shown = effect_points::Shown::selected(&session);
         let points = effect_points::frame(
             &mut self.effect_points,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &shown,
@@ -3077,7 +3199,7 @@ impl Panel for CompositionViewer {
         let handles = plugin_handles::frame(
             &mut self.plugin_handles,
             ui,
-            &resp,
+            tool_resp,
             area,
             cx,
             &session,
@@ -3092,7 +3214,7 @@ impl Panel for CompositionViewer {
         let gradients = gradient_points::frame(
             &mut self.gradient_points,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &comp,
@@ -3111,7 +3233,7 @@ impl Panel for CompositionViewer {
         let puppet = puppet_tool::frame(
             &mut self.puppet,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &comp,
@@ -3127,7 +3249,7 @@ impl Panel for CompositionViewer {
         let sketching = motion_sketch::frame(
             &mut self.sketch,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &info,
@@ -3145,7 +3267,7 @@ impl Panel for CompositionViewer {
             motion_path::frame(
                 &mut self.motion_path,
                 ui,
-                &resp,
+                tool_resp,
                 cx,
                 &session,
                 &info,
@@ -3174,7 +3296,7 @@ impl Panel for CompositionViewer {
         let pen = pen_tool::frame(
             &mut self.pen,
             ui,
-            &resp,
+            tool_resp,
             cx,
             &session,
             &info,
@@ -3183,11 +3305,13 @@ impl Panel for CompositionViewer {
             effective,
             &painter,
             None,
+            &mut self.select.vertices,
         );
         // Each point of the Pen and each press of a shape tool turn Toggle Mask and Shape
         // Path Visibility on, also when it was turned off by hand in between; a tool taken or
         // a mask selected does not (AE 26.2.1).
-        let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        let pressed =
+            tool_resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
         let drawing = self.pen.places_point() || effective.is_shape() && pressed;
         if drawing && !self.was_drawing {
             session.lock().view_options.paths = true;
@@ -3203,8 +3327,14 @@ impl Panel for CompositionViewer {
             area,
             rulers,
             &opts,
-            effective == Tool::Selection && !puppet.owns && !path.owns && !points.owns && !tracks,
+            !raid_blocked
+                && effective == Tool::Selection
+                && !puppet.owns
+                && !path.owns
+                && !points.owns
+                && !tracks,
         );
+        let mut selection_painted = false;
         let select_cursor = if puppet.owns {
             puppet.cursor.map(cursor::Cursor::System)
         } else if tracks {
@@ -3213,29 +3343,43 @@ impl Panel for CompositionViewer {
             points.cursor.map(cursor::Cursor::System)
         } else if path.owns || sketching || guide_busy {
             path.cursor
-        } else {
+        } else if raid_blocked {
             puppet
                 .cursor
                 .or(points.cursor)
                 .map(cursor::Cursor::System)
                 .or(path.cursor)
-                .or_else(|| {
-                    select_tool::frame(
-                        &mut self.select,
-                        self.plugin_handles.declined,
-                        ui,
-                        &resp,
-                        cx,
-                        &session,
-                        &info,
-                        &comp,
-                        &view,
-                        effective,
-                        &painter,
-                        &key_view,
-                    )
-                })
+        } else {
+            selection_painted = effective == Tool::Selection;
+            let selection = select_tool::frame(
+                &mut self.select,
+                self.plugin_handles.declined,
+                ui,
+                &resp,
+                cx,
+                &session,
+                &info,
+                &comp,
+                &view,
+                effective,
+                &painter,
+                &key_view,
+            );
+            puppet
+                .cursor
+                .or(points.cursor)
+                .map(cursor::Cursor::System)
+                .or(path.cursor)
+                .or(selection)
         };
+        if let Some(slot) = mask_slot {
+            painter.set(
+                slot,
+                overlay::masks(cx.stage, &comp, &view, &selected, |prim| {
+                    pen.is_some() || selection_painted && self.select.paints_outline(prim)
+                }),
+            );
+        }
         // `BAE_LOG=bae::viewer::input=debug`: what a press or release in the
         // viewer reached (clicks that select nothing on some systems).
         if tracing::enabled!(target: "bae::viewer::input", tracing::Level::DEBUG) {
@@ -3272,7 +3416,7 @@ impl Panel for CompositionViewer {
                 );
             }
         }
-        if resp.hovered() {
+        if !raid_blocked && resp.hovered() {
             // A small star by the crosshair: the drag makes a shape, not a mask.
             let makes_shape = effective.is_shape()
                 && match &self.shape {
@@ -3299,7 +3443,7 @@ impl Panel for CompositionViewer {
                     .unwrap_or_else(|| cursor::for_tool(shown, hover)),
             );
         }
-        if resp.secondary_clicked() {
+        if !raid_blocked && resp.secondary_clicked() {
             self.menu_key = resp
                 .interact_pointer_pos()
                 .and_then(|p| self.motion_path.key_at(p));
@@ -3310,7 +3454,7 @@ impl Panel for CompositionViewer {
                 }
             }
         }
-        if !tracks && !self.feather.point_menu() {
+        if !tracks && !self.feather.point_menu() && !raid_blocked {
             menu::frame(
                 &mut self.menu_layers,
                 self.menu_key.as_ref(),
@@ -3415,18 +3559,32 @@ impl Panel for CompositionViewer {
 
         // 3D Reference Axes: the world axes as the view's camera sees them.
         let opts = session.lock().view_options;
-        if opts.axes
+        let axes_shown = if opts.axes
             && opts.layer_controls
             && comp.layers.iter().any(render::is_3d)
             && let Some((camera, _)) = view.camera.as_ref()
         {
             reference_axes(&ui.painter_at(area), area, &camera.world);
-        }
+            true
+        } else {
+            false
+        };
         let high = self.banner.ui(ui, cx, &session, area);
         (self.missing_text).ui(ui, cx.stage, &comp, area, high);
         crate::tracker::camera::banner(ui, cx, area);
         caps_lock_bar(ui, cx, area);
-        crate::presence::follow_bar(ui, cx, area);
+        let follow_bar_height = crate::presence::follow_bar(ui, cx, area);
+        let raid_esc_taken = raid_pre_esc
+            || self.paint_raid_overlay(
+                ui,
+                cx,
+                area,
+                &view,
+                &info,
+                time,
+                follow_bar_height,
+                axes_shown,
+            );
         self.other_views(ui, cx, &session, &info, &comp, &pane_rects, &panes, active);
         let camera = comp.camera.and_then(|i| comp.layers.get(i));
         let camera = camera.map(|l| (l.name.clone(), l.path.clone()));
@@ -3445,6 +3603,8 @@ impl Panel for CompositionViewer {
             || self.pen.busy()
             || self.select.busy()
             || self.select.free.is_some()
+            || raid_esc_taken
+            || bae_raid_ui::wants_escape(cx.resources)
             || ui.ctx().text_edit_focused()
             || egui::Popup::is_any_open(ui.ctx());
     }

@@ -88,8 +88,11 @@ impl<'a> Definitions<'a> {
         let Some(mn) = string(effect, "match_name") else {
             return of(None);
         };
-        // AE's own, whatever a file of an earlier BAE says of them.
-        if effects::ae_params(mn).is_some() || effects::is_obsolete(mn) {
+        // AE's own, whatever a file of an earlier BAE says of them. Bundled third-party plug-ins
+        // like Mocha AE keep their imported `parT` when present (and rebuild from `app` otherwise).
+        if (effects::ae_params(mn).is_some() && !super::keeps_imported_part(mn))
+            || effects::is_obsolete(mn)
+        {
             return of(self.app.def(mn).map(Cow::Owned));
         }
         // One with a longer name than AE opens is written anew where that can be.

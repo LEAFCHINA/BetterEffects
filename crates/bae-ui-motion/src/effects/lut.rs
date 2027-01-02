@@ -62,7 +62,10 @@ pub(super) fn browse(inv: &Invocation, cx: &PanelContext<'_>) {
     }
     let request = OpenRequest {
         title: tr("Browse...").into(),
-        filters: vec![("LUT".into(), vec!["cube".into()])],
+        filters: vec![(
+            "LUT".into(),
+            vec!["cube".into(), "spi1d".into(), "spi3d".into(), "itx".into()],
+        )],
         ..Default::default()
     };
     let Some(path) = SharedFilePicker::open(cx.resources, &request)

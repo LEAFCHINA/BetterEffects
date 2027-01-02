@@ -7,6 +7,7 @@
 use bae_anim::glam::{DVec2, DVec3};
 use bae_model::{BezierPath, PrimPath};
 use bae_motion::query::{self, CompInfo};
+use bae_motion::spline::{self, SplineControl, SplineMode};
 use bae_ui::PanelContext;
 use egui::{Painter, Pos2, Stroke};
 use serde_json::json;
@@ -44,7 +45,7 @@ impl VertexSelection {
     /// The selected vertices of `p`.
     fn of(&self, p: &EditablePath) -> Vec<usize> {
         if self.masks.contains(&p.prim) {
-            (0..p.path.vertices.len()).collect()
+            (0..p.point_count()).collect()
         } else if self.prim.as_ref() == Some(&p.prim) {
             self.indices.clone()
         } else {
@@ -56,11 +57,16 @@ impl VertexSelection {
 /// What the pointer is over on the editable paths.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
-    /// A direction handle of a selected vertex.
+    /// A direction handle of a selected Bezier vertex.
     Handle {
         path: usize,
         index: usize,
         out: bool,
+    },
+    /// A weight handle of a selected spline control point.
+    WeightHandle {
+        path: usize,
+        index: usize,
     },
     Vertex {
         path: usize,
@@ -68,14 +74,38 @@ pub(super) enum Hit {
     },
 }
 
-/// The handle (of a selected vertex) or vertex under `pos`.
+/// The handle (of a selected vertex / control point) or vertex under `pos`.
 pub(super) fn hit(
     paths: &[EditablePath],
     sel: &VertexSelection,
     view: &View,
     pos: Pos2,
 ) -> Option<Hit> {
+    const VERTEX_CORE: f32 = 3.5;
+    let mut best = overlay::nearest_vertex(paths, view, pos)
+        .map(|(d, path, index)| (d, Hit::Vertex { path, index }));
+    if let Some((d, vertex)) = best
+        && d <= VERTEX_CORE
+    {
+        return Some(vertex);
+    }
+    let mut consider = |tip: Pos2, radius: f32, handle: Hit| {
+        let distance = tip.distance(pos);
+        if distance <= radius && best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, handle));
+        }
+    };
     for (pi, p) in paths.iter().enumerate() {
+        if p.is_spline()
+            && let Some(ctrl) = &p.spline
+        {
+            for i in sel.of(p) {
+                if let Some((_, h)) = overlay::weight_handle_screen(view, &p.to_comp, ctrl, i) {
+                    consider(h, 6.0, Hit::WeightHandle { path: pi, index: i });
+                }
+            }
+            continue;
+        }
         for i in sel.of(p) {
             if i >= p.path.vertices.len() {
                 continue;
@@ -89,20 +119,19 @@ pub(super) fn hit(
                 }
                 let v = p.path.vertices[i];
                 let h = overlay::to_screen(view, &p.to_comp, [v[0] + t[0], v[1] + t[1]]);
-                if h.distance(pos) <= 5.0 {
-                    return Some(Hit::Handle {
+                consider(
+                    h,
+                    5.0,
+                    Hit::Handle {
                         path: pi,
                         index: i,
                         out,
-                    });
-                }
+                    },
+                );
             }
         }
     }
-    match overlay::hit(paths, view, pos) {
-        Some(overlay::PathHit::Vertex { path, index }) => Some(Hit::Vertex { path, index }),
-        _ => None,
-    }
+    best.map(|(_, hit)| hit)
 }
 
 /// A press on a vertex: select it (Shift toggles; an already selected vertex
@@ -123,15 +152,18 @@ pub(super) fn press_vertex(sel: &mut VertexSelection, prim: &PrimPath, i: usize,
     }
 }
 
-/// A drag of vertices or a handle.
+/// A drag of vertices, a Bezier direction handle, or a spline weight handle.
 pub(super) struct PathDrag {
     path: EditablePath,
     now: BezierPath,
+    now_spline: Option<SplineControl>,
     what: Hit,
     indices: Vec<usize>,
     /// Other masks selected whole: they move with the dragged vertices.
-    others: Vec<(EditablePath, BezierPath)>,
+    others: Vec<(EditablePath, BezierPath, Option<SplineControl>)>,
     start: DVec2,
+    /// Weight change per comp pixel, projected onto the displayed handle axis.
+    weight_per_pixel: DVec2,
     /// Guide and grid lines the grabbed vertex snaps to (`(vertical, at)`,
     /// comp pixels) and how near it must come.
     lines: Vec<(bool, f64)>,
@@ -140,16 +172,29 @@ pub(super) struct PathDrag {
 
 impl PathDrag {
     pub fn new(path: EditablePath, what: Hit, sel: &VertexSelection, start: DVec2) -> Self {
+        let now_spline = path.spline.clone().filter(|_| path.is_spline());
         PathDrag {
             now: path.path.clone(),
+            now_spline,
             indices: sel.of(&path),
             path,
             what,
             others: Vec::new(),
             start,
+            weight_per_pixel: DVec2::ZERO,
             lines: Vec::new(),
             line_snap: 0.0,
         }
+    }
+
+    /// Use the same projected axis as the painted handle, including non-square pixels.
+    pub fn with_weight_view(mut self, view: &View) -> Self {
+        if let (Hit::WeightHandle { index, .. }, Some(ctrl)) = (self.what, &self.now_spline) {
+            let dir = overlay::weight_handle_screen_dir(view, &self.path.to_comp, ctrl, index);
+            self.weight_per_pixel = DVec2::new(f64::from(dir.x * view.aspect), f64::from(dir.y))
+                * (f64::from(view.scale) / f64::from(overlay::WEIGHT_HANDLE_LEN));
+        }
+        self
     }
 
     /// Move these masks (selected whole) along with a vertex drag.
@@ -159,7 +204,8 @@ impl PathDrag {
             .filter(|p| p.prim != self.path.prim)
             .map(|p| {
                 let now = p.path.clone();
-                (p, now)
+                let now_spline = p.spline.clone().filter(|_| p.is_spline());
+                (p, now, now_spline)
             })
             .collect();
         self
@@ -179,7 +225,16 @@ impl PathDrag {
         let Hit::Vertex { index, .. } = self.what else {
             return d;
         };
-        let Some(v) = self.path.path.vertices.get(index) else {
+        let v = if self.path.is_spline() {
+            self.path
+                .spline
+                .as_ref()
+                .and_then(|c| c.points.get(index))
+                .map(|pt| pt.pos)
+        } else {
+            self.path.path.vertices.get(index).copied()
+        };
+        let Some(v) = v else {
             return d;
         };
         let at = self
@@ -213,6 +268,7 @@ impl PathDrag {
         let mut d = p - self.start;
         let base = &self.path.path;
         self.now = base.clone();
+        self.now_spline = self.path.spline.clone().filter(|_| self.path.is_spline());
         match self.what {
             Hit::Vertex { .. } => {
                 if shift {
@@ -224,17 +280,54 @@ impl PathDrag {
                 }
                 let d = self.snapped(d);
                 let l = self.local_vector(d);
-                for &i in &self.indices {
-                    if let Some(v) = self.now.vertices.get_mut(i) {
-                        *v = [v[0] + l[0], v[1] + l[1]];
+                if self.path.is_spline()
+                    && let Some(mut ctrl) = self.path.spline.clone()
+                {
+                    for &i in &self.indices {
+                        if let Some(pt) = ctrl.points.get_mut(i) {
+                            pt.pos = [pt.pos[0] + l[0], pt.pos[1] + l[1]];
+                        }
+                    }
+                    ctrl.snapshot = None;
+                    self.now = self.path.bake_spline(&ctrl);
+                    self.now_spline = Some(ctrl);
+                } else {
+                    for &i in &self.indices {
+                        if let Some(v) = self.now.vertices.get_mut(i) {
+                            *v = [v[0] + l[0], v[1] + l[1]];
+                        }
                     }
                 }
-                for (p, now) in &mut self.others {
+                for (p, now, now_spline) in &mut self.others {
                     let l = local_vector(p, self.start, d);
-                    *now = p.path.clone();
-                    for v in &mut now.vertices {
-                        *v = [v[0] + l[0], v[1] + l[1]];
+                    if p.is_spline()
+                        && let Some(mut ctrl) = p.spline.clone()
+                    {
+                        for pt in &mut ctrl.points {
+                            pt.pos = [pt.pos[0] + l[0], pt.pos[1] + l[1]];
+                        }
+                        ctrl.snapshot = None;
+                        *now = p.bake_spline(&ctrl);
+                        *now_spline = Some(ctrl);
+                    } else {
+                        *now = p.path.clone();
+                        for v in &mut now.vertices {
+                            *v = [v[0] + l[0], v[1] + l[1]];
+                        }
                     }
+                }
+            }
+            Hit::WeightHandle { index, .. } => {
+                if self.path.is_spline()
+                    && let Some(mut ctrl) = self.path.spline.clone()
+                    && let Some(pt) = ctrl.points.get_mut(index)
+                {
+                    let delta = d.dot(self.weight_per_pixel);
+                    let (min_w, max_w) = self.path.spline_mode.weight_range();
+                    pt.weight = spline::clamp_finite(pt.weight + delta, min_w, max_w);
+                    ctrl.snapshot = None;
+                    self.now = self.path.bake_spline(&ctrl);
+                    self.now_spline = Some(ctrl);
                 }
             }
             Hit::Handle { index, out, .. } => {
@@ -276,18 +369,52 @@ impl PathDrag {
 
     pub fn changed(&self) -> bool {
         self.now != self.path.path
+            || self.now_spline != self.path.spline
+            || self
+                .others
+                .iter()
+                .any(|(p, now, s)| *now != p.path || *s != p.spline)
     }
 
     /// One undo step, for every mask moved.
     pub fn commit(&self, cx: &mut PanelContext<'_>, session: &SharedSession, info: &CompInfo) {
         if self.others.is_empty() {
-            set_vertices(cx, session, info, &self.path.prim, &self.now);
+            if let Some(ctrl) = &self.now_spline
+                && self.path.is_spline()
+            {
+                set_spline(
+                    cx,
+                    session,
+                    info,
+                    &self.path.prim,
+                    self.path.spline_mode,
+                    ctrl,
+                );
+            } else {
+                set_vertices(cx, session, info, &self.path.prim, &self.now);
+            }
             return;
         }
         cx.one_step(|cx| {
-            for (prim, path) in self.previews() {
-                let params = vertices_params(cx, session, info, &prim, &path);
-                cx.invoke_with("path.set_vertices", params);
+            let main = std::iter::once((
+                &self.path.prim,
+                self.path.spline_mode,
+                &self.now,
+                &self.now_spline,
+            ));
+            let rest = self
+                .others
+                .iter()
+                .map(|(p, now, s)| (&p.prim, p.spline_mode, now, s));
+            for (prim, mode, path, ctrl) in main.chain(rest) {
+                if let Some(ctrl) = ctrl
+                    && mode != SplineMode::Bezier
+                {
+                    set_spline(cx, session, info, prim, mode, ctrl);
+                } else {
+                    let params = vertices_params(cx, session, info, prim, path);
+                    cx.invoke_with("path.set_vertices", params);
+                }
             }
         });
     }
@@ -298,15 +425,31 @@ impl PathDrag {
             .chain(
                 self.others
                     .iter()
-                    .map(|(p, now)| (p.prim.clone(), now.clone())),
+                    .map(|(p, now, _)| (p.prim.clone(), now.clone())),
             )
             .collect()
+    }
+
+    /// Carry the cage and curve together, including masks moved as a group.
+    pub fn editable_previews(&self) -> Vec<EditablePath> {
+        std::iter::once(self.preview())
+            .chain(self.others.iter().map(|(p, path, spline)| EditablePath {
+                path: path.clone(),
+                spline: spline.clone(),
+                ..p.clone()
+            }))
+            .collect()
+    }
+
+    pub fn includes(&self, prim: &PrimPath) -> bool {
+        &self.path.prim == prim || self.others.iter().any(|(p, ..)| &p.prim == prim)
     }
 
     /// The path being edited, for drawing.
     pub fn preview(&self) -> EditablePath {
         EditablePath {
             path: self.now.clone(),
+            spline: self.now_spline.clone().or_else(|| self.path.spline.clone()),
             ..self.path.clone()
         }
     }
@@ -314,6 +457,28 @@ impl PathDrag {
     pub fn prim(&self) -> &PrimPath {
         &self.path.prim
     }
+}
+
+pub(super) fn set_spline(
+    cx: &mut PanelContext<'_>,
+    session: &SharedSession,
+    info: &CompInfo,
+    prim: &PrimPath,
+    mode: SplineMode,
+    control: &SplineControl,
+) {
+    let time = session.lock().time(&info.path);
+    let mut clean = control.sanitized(mode);
+    clean.snapshot = None;
+    cx.invoke_with(
+        "spline.set_points",
+        json!({
+            "path": prim,
+            "time": query::to_key_time(cx.stage, prim, time),
+            "mode": mode,
+            "control": clean,
+        }),
+    );
 }
 
 pub(super) fn set_vertices(
@@ -386,6 +551,30 @@ pub(super) fn delete(
     let Some(p) = paths.iter().find(|p| sel.prim.as_ref() == Some(&p.prim)) else {
         return false;
     };
+    if p.is_spline()
+        && let Some(ctrl) = &p.spline
+    {
+        let mut idx: Vec<usize> = sel
+            .indices
+            .iter()
+            .copied()
+            .filter(|i| *i < ctrl.points.len())
+            .collect();
+        idx.sort_unstable();
+        idx.dedup();
+        if idx.is_empty() {
+            return false;
+        }
+        if ctrl.points.len().saturating_sub(idx.len()) == 0 {
+            idx.remove(0);
+        }
+        let mut next = ctrl.clone();
+        for &i in idx.iter().rev() {
+            next = spline::remove_control_point(&next, i);
+        }
+        set_spline(cx, session, info, &p.prim, p.spline_mode, &next);
+        return true;
+    }
     let mut idx: Vec<usize> = sel
         .indices
         .iter()
@@ -421,8 +610,10 @@ pub(super) fn delete(
 /// each vertex a small dot, the first one ringed.
 pub(super) fn paint_dots(painter: &Painter, view: &View, paths: &[EditablePath]) {
     for p in paths {
-        for i in 0..p.path.vertices.len() {
-            let c = p.screen(view, i);
+        for i in 0..p.point_count() {
+            let Some(c) = p.control_screen(view, i) else {
+                continue;
+            };
             painter.circle_filled(c, 3.0, p.color);
             if i == 0 {
                 painter.circle_stroke(c, 5.0, Stroke::new(1.0, p.color));
@@ -432,7 +623,7 @@ pub(super) fn paint_dots(painter: &Painter, view: &View, paths: &[EditablePath])
 }
 
 /// Mask paths of the selected layers with their vertices (selected ones filled)
-/// and the handles of the selected vertices.
+/// and the handles of the selected vertices (or spline cages, points, and weight handles).
 pub(super) fn paint(
     painter: &Painter,
     view: &View,
@@ -449,6 +640,27 @@ pub(super) fn paint(
         )
     };
     for p in paths {
+        if p.is_spline()
+            && let Some(ctrl) = &p.spline
+        {
+            overlay::paint_spline_cage(painter, view, ctrl, &p.to_comp, p.color);
+            for (i, pt) in ctrl.points.iter().enumerate() {
+                let selected = sel.has(&p.prim, i);
+                overlay::paint_spline_point(
+                    painter,
+                    view,
+                    &p.to_comp,
+                    *pt,
+                    selected,
+                    i == 0,
+                    p.color,
+                );
+                if selected {
+                    overlay::paint_weight_handle(painter, view, &p.to_comp, ctrl, i);
+                }
+            }
+            continue;
+        }
         for i in 0..p.path.vertices.len() {
             let vs = p.screen(view, i);
             if sel.has(&p.prim, i) || filled == Some(&p.prim) {
@@ -479,6 +691,90 @@ pub(super) fn paint(
                     Stroke::new(1.0, p.color),
                     egui::StrokeKind::Inside,
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bae_anim::glam::DMat4;
+    use spline::SplinePoint;
+
+    fn fixture(mode: SplineMode, weight: f64) -> (EditablePath, VertexSelection, View) {
+        let ctrl = SplineControl {
+            closed: false,
+            points: vec![
+                SplinePoint::new([0.0, 40.0], 0.0),
+                SplinePoint::new([40.0, 40.0], weight),
+                SplinePoint::new([80.0, 0.0], 0.0),
+            ],
+            snapshot: None,
+        };
+        let path = EditablePath {
+            prim: PrimPath::new("/mask").unwrap(),
+            path: spline::bake_to_bezier(mode, &ctrl),
+            to_comp: DMat4::IDENTITY,
+            color: egui::Color32::WHITE,
+            spline_mode: mode,
+            spline: (mode != SplineMode::Bezier).then_some(ctrl),
+            spline_time: None,
+        };
+        let mut sel = VertexSelection::default();
+        press_vertex(&mut sel, &path.prim, 1, false);
+        let view = View {
+            origin: Pos2::ZERO,
+            scale: 1.0,
+            aspect: 1.0,
+            point: 5.0,
+            camera: None,
+        };
+        (path, sel, view)
+    }
+
+    #[test]
+    fn short_tangent_respects_vertex_core_distance_and_ties() {
+        let (mut p, sel, view) = fixture(SplineMode::Bezier, 0.0);
+        p.path.out_tangents[1] = [3.0, 0.0];
+        let pick =
+            |p: &EditablePath, x| hit(std::slice::from_ref(p), &sel, &view, egui::pos2(x, 40.0));
+        let vertex = Some(Hit::Vertex { path: 0, index: 1 });
+        assert_eq!(pick(&p, 40.0), vertex);
+        assert_eq!(pick(&p, 43.5), vertex);
+        p.path.out_tangents[1] = [8.0, 0.0];
+        assert_eq!(pick(&p, 44.0), vertex);
+        assert!(matches!(
+            pick(&p, 44.5),
+            Some(Hit::Handle { out: true, .. })
+        ));
+        p.path.vertices[0] = [38.0, 40.0];
+        assert_eq!(pick(&p, 40.0), vertex);
+    }
+
+    #[test]
+    fn hard_corner_weight_can_be_dragged_on_the_displayed_axis() {
+        for mode in [SplineMode::BSpline, SplineMode::XSpline] {
+            for weight in [0.0, 0.01, 0.12, 0.15, 0.25] {
+                let (p, sel, mut view) = fixture(mode, weight);
+                view.aspect = 2.0;
+                view.scale = 1.5;
+                let ctrl = p.spline.as_ref().unwrap();
+                assert!(overlay::weight_handle_screen(&view, &p.to_comp, ctrl, 0).is_none());
+                let (vs, h) = overlay::weight_handle_screen(&view, &p.to_comp, ctrl, 1).unwrap();
+                let dir = overlay::weight_handle_screen_dir(&view, &p.to_comp, ctrl, 1);
+                let paths = std::slice::from_ref(&p);
+                assert_eq!(
+                    hit(paths, &sel, &view, vs),
+                    Some(Hit::Vertex { path: 0, index: 1 })
+                );
+                let what = hit(paths, &sel, &view, h).unwrap();
+                assert_eq!(what, Hit::WeightHandle { path: 0, index: 1 });
+                let mut d = PathDrag::new(p, what, &sel, view.to_comp(h)).with_weight_view(&view);
+                d.update(view.to_comp(h + dir * 9.0), false);
+                let moved = d.now_spline.as_ref().unwrap().points[1];
+                assert!((moved.weight - weight - 0.25).abs() < 1e-5);
+                assert_eq!(moved.pos, [40.0, 40.0]);
             }
         }
     }

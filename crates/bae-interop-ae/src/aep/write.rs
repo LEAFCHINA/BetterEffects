@@ -41,6 +41,12 @@ pub(super) fn is_aes_own(mn: &str) -> bool {
     effects::ae_params(mn).is_some()
 }
 
+/// Bundled third-party plug-ins shipped with AE whose imported `parT` should be preserved verbatim
+/// rather than discarded and synthesized from `AE_PARAMS`.
+pub(super) fn keeps_imported_part(mn: &str) -> bool {
+    mn == "mochaAECC"
+}
+
 fn put<const N: usize>(b: &mut [u8], at: usize, bytes: [u8; N]) {
     b[at..at + N].copy_from_slice(&bytes);
 }

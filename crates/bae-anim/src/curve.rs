@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bae_model::{BezierPath, Ease, FeatherPoint, Interpolation, Keyframe, Time, Value};
 
@@ -43,7 +44,7 @@ enum Comps {
     /// Numeric components (float, vec2, vec3, color, float list).
     Num(Vec<f64>),
     /// Mask / shape path; interpolated vertex by vertex with one shared ease.
-    Path(BezierPath),
+    Path(Arc<BezierPath>),
     /// Anything else: only hold interpolation makes sense.
     Discrete,
 }
@@ -363,6 +364,9 @@ impl Curve {
                     recompose(&a.value, &out)
                 }
             }
+            (Comps::Path(pa), Comps::Path(pb)) if Arc::ptr_eq(pa, pb) => {
+                Value::Bezier(Arc::clone(pa))
+            }
             (Comps::Path(pa), Comps::Path(pb)) if let Some((pa, pb)) = matched(pa, pb) => {
                 let ho = path_handle(&a.ease_out, a.interp_out, dt);
                 let hi = path_handle(&b.ease_in, b.interp_in, dt);
@@ -631,7 +635,7 @@ fn decompose(v: &Value) -> Comps {
         Value::FloatList(x) => Comps::Num(x.clone()),
         // Times (time remap) interpolate in seconds, so speeds are seconds per second.
         Value::Time(t) => Comps::Num(vec![t.as_seconds()]),
-        Value::Bezier(p) => Comps::Path(BezierPath::clone(p)),
+        Value::Bezier(p) => Comps::Path(Arc::clone(p)),
         _ => Comps::Discrete,
     }
 }
@@ -1314,5 +1318,49 @@ mod tests {
             .map(|i| f(c.sample(secs(i as f64 / 100.0))))
             .fold(f64::MIN, f64::max);
         assert_eq!(max, 100.0);
+    }
+
+    #[test]
+    fn bezier_curve_shares_arc_without_deep_cloning() {
+        let p0 = Arc::new(BezierPath {
+            vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+            in_tangents: vec![[0.0; 2]; 3],
+            out_tangents: vec![[0.0; 2]; 3],
+            closed: true,
+            feather: Vec::new(),
+        });
+        let p1 = Arc::new(BezierPath {
+            vertices: vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0]],
+            in_tangents: vec![[0.0; 2]; 3],
+            out_tangents: vec![[0.0; 2]; 3],
+            closed: true,
+            feather: Vec::new(),
+        });
+        let map = keys(vec![
+            (0.0, Keyframe::linear(Value::Bezier(Arc::clone(&p0)))),
+            (1.0, Keyframe::linear(Value::Bezier(Arc::clone(&p0)))),
+            (2.0, Keyframe::linear(Value::Bezier(Arc::clone(&p1)))),
+        ]);
+        let before_p0 = Arc::strong_count(&p0);
+        let before_p1 = Arc::strong_count(&p1);
+        let curve = Curve::new(&map, CurveKind::PerDimension).unwrap();
+        // Each key stores one Arc in `Key::value` and one in `Comps::Path`.
+        assert_eq!(Arc::strong_count(&p0), before_p0 + 4);
+        assert_eq!(Arc::strong_count(&p1), before_p1 + 2);
+        // Sampling between two keys sharing the same Arc returns that Arc directly.
+        match curve.sample(secs(0.5)) {
+            Value::Bezier(sampled) => assert!(Arc::ptr_eq(&sampled, &p0)),
+            other => panic!("expected Bezier, got {other:?}"),
+        }
+        // Sampling between distinct paths interpolates vertices linearly.
+        match curve.sample(secs(1.5)) {
+            Value::Bezier(sampled) => {
+                assert_eq!(
+                    sampled.vertices,
+                    vec![[5.0, 5.0], [15.0, 5.0], [15.0, 15.0]]
+                );
+            }
+            other => panic!("expected Bezier, got {other:?}"),
+        }
     }
 }

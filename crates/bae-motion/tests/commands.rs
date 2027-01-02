@@ -7,6 +7,9 @@ use bae_model::{
 use bae_motion::query;
 use serde_json::{Value as Json, json};
 
+#[path = "commands/spline_keys.rs"]
+mod spline_keys;
+
 struct Fx {
     stage: Stage,
     reg: CommandRegistry,

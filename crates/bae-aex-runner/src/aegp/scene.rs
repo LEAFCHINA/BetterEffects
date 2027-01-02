@@ -19,6 +19,9 @@ use crate::host::{FrameCall, running};
 /// A comp that was asked about, in a state of the project.
 struct Known {
     stamp: u64,
+    /// Last stamp at which the tree structure (layers, masks, effects, nodes)
+    /// is known unchanged; advances past `stamp` only on pure keyframe edits.
+    tree_stamp: u64,
     frame: Box<FrameCall>,
     /// The layers BAE said all of; of the others it said where and when they are.
     whole: HashSet<u32>,
@@ -67,7 +70,18 @@ pub(crate) fn scene_at(comp: u32, t: f64, layer: u32) -> Option<Scene> {
 
 /// The comp layer `layer` is in, as it is now, with all of that layer.
 pub(super) fn comp_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
+    comp_of_for(layer, false)
+}
+
+fn comp_of_for<'a>(layer: u32, tree_only: bool) -> Option<&'a mut FrameCall> {
     let now = script::idle_stamp()?.now;
+    let matches = |k: &Known| {
+        if tree_only {
+            k.tree_stamp == now
+        } else {
+            k.stamp == now
+        }
+    };
     /// What there is of the layer: nothing, where it is (and what is to be asked for: the comp,
     /// its time, the layers), or all.
     enum There {
@@ -76,9 +90,7 @@ pub(super) fn comp_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
         Whole,
     }
     let there = COMPS.with_borrow_mut(|all| {
-        let found = all
-            .iter_mut()
-            .find(|k| k.stamp == now && k.frame.has(layer));
+        let found = all.iter_mut().find(|k| matches(k) && k.frame.has(layer));
         let Some(k) = found else {
             return There::No;
         };
@@ -103,9 +115,7 @@ pub(super) fn comp_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
         There::Part(comp, at, ids) => {
             let more = read(&idle::comp_expr(comp), Some(at), &ids, true)?;
             COMPS.with_borrow_mut(|all| {
-                let k = all
-                    .iter_mut()
-                    .find(|k| k.stamp == now && k.frame.has(layer))?;
+                let k = all.iter_mut().find(|k| matches(k) && k.frame.has(layer))?;
                 k.whole.extend(whole(&more));
                 // (One BAE says nothing of is not asked for again.)
                 k.whole.extend(ids);
@@ -134,6 +144,7 @@ pub(super) fn comp_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
                 });
                 all.push(Known {
                     stamp: now,
+                    tree_stamp: now,
                     frame,
                     whole: all_of,
                     next: 1,
@@ -143,14 +154,37 @@ pub(super) fn comp_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
         }
     }
     let found = COMPS.with_borrow_mut(|all| {
-        let found = all
-            .iter_mut()
-            .find(|k| k.stamp == now && k.frame.has(layer));
+        let found = all.iter_mut().find(|k| matches(k) && k.frame.has(layer));
         found.map(|k| &raw mut *k.frame)
     })?;
     // SAFETY: boxes stay where they are, and as long as the caller, which asks for no other
     // project twice meanwhile.
     Some(unsafe { &mut *found })
+}
+
+/// Records that the stamp advanced from `before` to `after` strictly due to
+/// a keyframe mutation on a non-effect stream (tree layout is unchanged).
+pub(super) fn note_key_mutation(before: u64, after: u64) {
+    if before == after {
+        return;
+    }
+    COMPS.with_borrow_mut(|all| {
+        for k in all.iter_mut() {
+            if k.tree_stamp == before {
+                k.tree_stamp = after;
+            }
+        }
+    });
+}
+
+/// Whether `node` lies outside `ADBE Effect Parade`, so keyframe edits cannot
+/// trigger `parameter_set` callbacks that might modify the layer's tree.
+pub(super) fn is_non_effect_node(node: u32) -> bool {
+    let nodes = nodes();
+    nodes
+        .all
+        .get(&node)
+        .is_some_and(|n| !n.path.iter().any(|(name, _)| name == "ADBE Effect Parade"))
 }
 
 /// The frame layer `layer` is told of in: the one that is open as long as it is as in the
@@ -165,6 +199,20 @@ pub(super) unsafe fn frame_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
     match open {
         Some(frame) if draws() || !script::moved_on() && frame.slot(layer).is_some() => Some(frame),
         open => comp_of(layer).or(open),
+    }
+}
+
+/// Like [`frame_of`], but accepts cached trees whose stamp only advanced due
+/// to pure keyframe edits ([`note_key_mutation`]).
+///
+/// # Safety
+/// Same as [`frame_of`].
+unsafe fn tree_frame_of<'a>(layer: u32) -> Option<&'a mut FrameCall> {
+    // SAFETY: as the caller accepts.
+    let open = unsafe { running() }.and_then(|c| c.frame.as_mut());
+    match open {
+        Some(frame) if draws() || !script::moved_on() && frame.slot(layer).is_some() => Some(frame),
+        open => comp_of_for(layer, true).or(open),
     }
 }
 
@@ -347,7 +395,7 @@ pub(super) fn found(node: u32) -> Option<(u32, u32)> {
         (node.layer, node.path.clone())
     };
     // SAFETY: called while the plug-in runs a command or an idle hook.
-    let tree = unsafe { frame_of(layer) }?.slot(layer)?.entries();
+    let tree = unsafe { tree_frame_of(layer) }?.slot(layer)?.entries();
     let mut at = 0;
     for (name, place) in &path {
         let group = tree.get(at as usize)?;
@@ -427,7 +475,7 @@ pub(super) fn carried(node: u32, from: u32, to: u32) {
 /// The ExtendScript expression for property `index` of `layer`'s tree, with `l` the layer.
 pub(super) fn expression(layer: u32, index: u32) -> Option<String> {
     // SAFETY: called while the plug-in runs a command or an idle hook.
-    let tree = unsafe { frame_of(layer) }?.slot(layer)?.entries();
+    let tree = unsafe { tree_frame_of(layer) }?.slot(layer)?.entries();
     let path = path_of(tree, index)?;
     let mut out = String::from("l");
     let mut group = tree.first()?;

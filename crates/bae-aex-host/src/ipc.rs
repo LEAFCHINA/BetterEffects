@@ -3136,8 +3136,13 @@ impl Runner {
             Err(_) => return Err(self.crashed()),
         };
         (self.restores, self.starting) = (None, None);
+        // Mid-dialog callbacks (such as Mocha frame/item checkouts) arrive while the
+        // editor is still open; calling `answered()` here clears `since`/`looked` and
+        // makes `Open::look` repeatedly pull focus back to the runner window.
         #[cfg(windows)]
-        self.windows.answered();
+        if !is_intermediate_dialog_reply(&reply) {
+            self.windows.answered();
+        }
         match reply {
             Reply::Failed(m) => Err(RunnerError::Failed(m)),
             Reply::Cancelled => Err(RunnerError::Cancelled),
@@ -3865,6 +3870,20 @@ pub(crate) fn layer_of(id: u32) -> CompLayer {
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_intermediate_dialog_reply(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::StateReady
+            | Reply::ScreenArea(..)
+            | Reply::PickColor { .. }
+            | Reply::Script(_)
+            | Reply::SoundBefore { .. }
+            | Reply::DialogFrame(..)
+            | Reply::DialogItem(..)
+    )
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn user_runner_keeps_the_plugin_for_window_tracking() {
@@ -3873,6 +3892,46 @@ fn user_runner_keeps_the_plugin_for_window_tracking() {
     let runner = Runner::start_for_user(&program, plugin).unwrap();
     assert!(runner.is_for_user() && !runner.is_unseen());
     assert_eq!(runner.plugin.as_deref(), Some(plugin));
+}
+
+#[cfg(test)]
+#[test]
+fn intermediate_dialog_replies_are_distinguished_from_terminal_replies() {
+    let at = LayerTime { time: 0, scale: 30 };
+    let script = PluginScript {
+        source: String::new(),
+        step: None,
+        can_wait: false,
+    };
+    let intermediate = [
+        Reply::StateReady,
+        Reply::ScreenArea(crate::ui::ScreenArea {
+            point: [0, 0],
+            side: 1,
+        }),
+        Reply::PickColor {
+            title: String::new(),
+            color: [0.0; 4],
+        },
+        Reply::Script(script),
+        Reply::SoundBefore { start: 0, count: 1 },
+        Reply::DialogFrame(at, 1),
+        Reply::DialogItem(at, 1, ItemView::Layer(1)),
+    ];
+    for reply in intermediate {
+        assert!(is_intermediate_dialog_reply(&reply), "{reply:?}");
+    }
+    let terminal = [
+        Reply::Dialog(DialogResult::default()),
+        Reply::Failed("err".into()),
+        Reply::Cancelled,
+        Reply::NeedsSounds(Vec::new()),
+        Reply::Done,
+        Reply::IdleAgain,
+    ];
+    for reply in terminal {
+        assert!(!is_intermediate_dialog_reply(&reply), "{reply:?}");
+    }
 }
 
 #[cfg(test)]

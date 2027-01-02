@@ -20,6 +20,7 @@ const MOST: usize = 20_000;
 pub struct FolderLook {
     files: Vec<(PrimPath, AssetFile)>,
     roots: Vec<PathBuf>,
+    depth: usize,
     /// The folders read, and when each had changed last. Also those that could
     /// not be read: a disk that is away has no time, and one when it is back.
     folders: Vec<(PathBuf, Option<SystemTime>)>,
@@ -49,16 +50,16 @@ impl FolderLook {
             *self = Self::default();
             return HashMap::new();
         }
-        let roots = resolver.base_dir.iter().chain(&resolver.search_dirs);
-        let roots: Vec<PathBuf> = roots.cloned().collect();
-        let others = files != self.files || roots != self.roots;
+        let roots = resolver.effective_search_roots();
+        let depth = resolver.effective_search_depth();
+        let others = files != self.files || roots != self.roots || depth != self.depth;
         if others || self.looked.is_none_or(|at| at.elapsed() >= pause) {
             let changed =
                 !others && (self.folders.iter()).any(|(folder, time)| changed_at(folder) != *time);
             if others || changed || self.once_more {
-                (self.files, self.roots) = (files, roots);
+                (self.files, self.roots, self.depth) = (files, roots, depth);
                 self.once_more = others || changed;
-                self.read(resolver.search_depth);
+                self.read(depth);
             }
             self.looked = Some(Instant::now());
         }
@@ -275,5 +276,20 @@ mod tests {
         );
         assert_eq!(found[&item], dir.path().join("m/x.mov"));
         assert_eq!(resolver.resolve(&file).path(), Some(&*found[&item]));
+    }
+
+    #[test]
+    fn single_file_bae_project_searches_its_containing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("film.bae");
+        let clip = dir.path().join("footage/a.png");
+        fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        fs::write(&proj, b"bae").unwrap();
+        fs::write(&clip, b"1234").unwrap();
+        let resolver = AssetResolver::new(Some(proj), Vec::new());
+        let (item, asset) = file("a.png");
+        let found =
+            FolderLook::default().find(&resolver, vec![(item.clone(), asset)], Duration::ZERO);
+        assert_eq!(found.get(&item), Some(&clip));
     }
 }

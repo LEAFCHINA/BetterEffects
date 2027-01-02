@@ -126,7 +126,7 @@ fn frame_at(path: &BezierPath, f: &FeatherPoint) -> Option<(DVec2, DVec2, f64)> 
 fn handle(path: &BezierPath, to_comp: &DMat4, f: &FeatherPoint, view: &View) -> Option<Pos2> {
     let (at, first, turn) = frame_at(path, f)?;
     let n = DVec2::from_angle(turn * f.corner_angle).rotate(first);
-    let r = if f.inner {
+    let r = if f.inner || f.radius < 0.0 {
         -f.radius.abs()
     } else {
         f.radius.abs()
@@ -166,22 +166,6 @@ pub(super) fn frame(
             .into_iter()
             .filter(|p| stage.prim(&p.prim).is_some_and(|v| v.is_a(&PrimType::MASK)))
             .collect();
-    // Feather boundaries and points of the selected layers' masks.
-    for p in &paths {
-        let stroke = Stroke::new(1.0, p.color.gamma_multiply(0.6));
-        for line in bae_render::mask::feather_offsets(&p.path, &[0.0, 1.0]) {
-            let screen: Vec<Pos2> = line
-                .iter()
-                .map(|q| overlay::to_screen(view, &p.to_comp, [q.x, q.y]))
-                .collect();
-            painter.add(egui::Shape::closed_line(screen, stroke));
-        }
-        for f in &p.path.feather {
-            if let Some(h) = handle(&p.path, &p.to_comp, f, view) {
-                painter.circle_stroke(h, 3.5, Stroke::new(1.0, p.color));
-            }
-        }
-    }
     let (pressed, released, alt) = ui.input(|i| {
         (
             i.pointer.primary_pressed(),
@@ -208,41 +192,47 @@ pub(super) fn frame(
             .map(|(p, i)| (p.prim.clone(), i));
         state.edit = None;
     }
+    // Keep painting contours and handles while the point menu or value dialog is open.
+    let mut menu_active = false;
     if let Some((mask, i)) = &state.menu {
-        let Some(p) = paths
+        menu_active = true;
+        if let Some(p) = paths
             .iter()
             .find(|p| &p.prim == mask && *i < p.path.feather.len())
-        else {
-            state.menu = None;
-            state.edit = None;
-            return;
-        };
-        let index = *i;
-        if state.show_menu(resp, p, index) {
-            let mut path = p.path.clone();
-            path.feather[index].hold ^= true;
-            super::path_edit::set_vertices(cx, session, info, &p.prim, &path);
-        }
-        if let Some((field, value)) = &mut state.edit {
-            match field.dialog(ui, value) {
-                dialog::Outcome::None => return,
-                dialog::Outcome::Ok => {
-                    let mut path = p.path.clone();
-                    field.set(&mut path.feather[index], *value);
-                    if path != p.path {
-                        super::path_edit::set_vertices(cx, session, info, &p.prim, &path);
+        {
+            let index = *i;
+            if state.show_menu(resp, p, index) {
+                let mut path = p.path.clone();
+                path.feather[index].hold ^= true;
+                super::path_edit::set_vertices(cx, session, info, &p.prim, &path);
+            }
+            let mut dialog_open = false;
+            if let Some((field, value)) = &mut state.edit {
+                match field.dialog(ui, value) {
+                    dialog::Outcome::None => dialog_open = true,
+                    dialog::Outcome::Ok => {
+                        let mut path = p.path.clone();
+                        field.set(&mut path.feather[index], *value);
+                        if path != p.path {
+                            super::path_edit::set_vertices(cx, session, info, &p.prim, &path);
+                        }
+                        state.edit = None;
+                    }
+                    dialog::Outcome::Cancel => {
+                        state.edit = None;
                     }
                 }
-                dialog::Outcome::Cancel => {}
             }
+            if !dialog_open && !resp.context_menu_opened() {
+                state.menu = None;
+            }
+        } else {
+            state.menu = None;
             state.edit = None;
         }
-        if !resp.context_menu_opened() {
-            state.menu = None;
-        }
-        return;
     }
-    if pressed
+    if !menu_active
+        && pressed
         && resp.hovered()
         && let Some(pos) = hover
     {
@@ -282,7 +272,7 @@ pub(super) fn frame(
             });
         }
     }
-    if let Some(d) = state.drag.as_mut() {
+    if !menu_active && let Some(d) = state.drag.as_mut() {
         // The radius follows the pointer along the path's normal at the point;
         // past the path it becomes an inner feather.
         let f = d.path.feather[d.index];
@@ -320,11 +310,35 @@ pub(super) fn frame(
             fp.radius = r.abs();
             fp.inner = r < 0.0;
         }
-        if let Some(h) = handle(&d.path, &d.to_comp, &d.path.feather[d.index], view) {
-            painter.circle_filled(h, 3.5, bae_ui::theme::color::ACCENT);
+    }
+    // Feather boundaries and points of the selected layers' masks; draw the
+    // updated drag path immediately so press frame contours match the handle.
+    for p in &paths {
+        let drag = state.drag.as_ref().filter(|d| d.mask == p.prim);
+        let (path, to_comp) = drag.map_or((&p.path, &p.to_comp), |d| (&d.path, &d.to_comp));
+        let stroke = Stroke::new(1.0, p.color.gamma_multiply(0.6));
+        for line in bae_render::mask::feather_offsets(path, &[0.0, 1.0]) {
+            let screen: Vec<Pos2> = line
+                .iter()
+                .map(|q| overlay::to_screen(view, to_comp, [q.x, q.y]))
+                .collect();
+            painter.extend(overlay::stroke_polyline(screen, true, stroke));
+        }
+        for f in &path.feather {
+            if let Some(h) = handle(path, to_comp, f, view) {
+                painter.circle_stroke(h, 3.5, Stroke::new(1.0, p.color));
+            }
         }
     }
-    if released && let Some(mut d) = state.drag.take() {
+    if let Some(d) = state.drag.as_ref()
+        && let Some(h) = handle(&d.path, &d.to_comp, &d.path.feather[d.index], view)
+    {
+        painter.circle_filled(h, 3.5, bae_ui::theme::color::ACCENT);
+    }
+    if !menu_active
+        && released
+        && let Some(mut d) = state.drag.take()
+    {
         use bae_motion::path::MaskTopologyEdit;
         let edit = if d.adding {
             Some(MaskTopologyEdit::AddFeather(d.path.feather[d.index]))

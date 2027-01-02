@@ -194,6 +194,10 @@ pub struct Document {
     share_later: Option<(ClientId, Arc<dyn Fn() + Send + Sync>)>,
     /// The named versions and branches in the file.
     named_saved: std::cell::RefCell<Named>,
+    /// Cached `(history_vv, raid_records_hash)` so `Named::of` avoids cloning
+    /// and hashing the entire `raid_records` map on every window-title tick.
+    raid_records_hash_cache:
+        std::cell::RefCell<Option<(bae_model::loro::VersionVector, Option<u64>)>>,
     /// The name the project's file was given while it was open.
     renamed_to: Option<PathBuf>,
     /// Links to a shared folder or hub still closing in the background.
@@ -293,6 +297,10 @@ struct Named(Vec<[String; 3]>);
 
 impl Named {
     fn of(history: &bae_sync::History) -> Self {
+        Self::of_with_raid_hash(history, raid_records_hash(history))
+    }
+
+    fn of_with_raid_hash(history: &bae_sync::History, raid_hash: Option<u64>) -> Self {
         let branches = history.branches();
         let lines =
             std::iter::once(Line::Main).chain(branches.iter().map(|b| Line::Branch(b.id.clone())));
@@ -312,9 +320,17 @@ impl Named {
                 String::new(),
             ]);
         }
+        if let Some(hash) = raid_hash {
+            named.push(["raid.records".into(), format!("{hash:016x}"), String::new()]);
+        }
         named.cold_sort();
         Named(named)
     }
+}
+
+fn raid_records_hash(history: &bae_sync::History) -> Option<u64> {
+    let raid = history.extension_map_entries(bae_raid::RAID_RECORDS_MAP);
+    (!raid.is_empty()).then(|| bae_raid::records::hash_entries(&raid))
 }
 
 /// Where a project is shared.
@@ -478,6 +494,21 @@ impl Sharing {
 
     pub fn connection_mut(&mut self) -> Option<&mut Connection> {
         self.connection.as_mut()
+    }
+
+    /// Last access level granted by the folder or hub link.
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// Whether other collaborators were present in this project at the last pump.
+    pub fn others_here(&self) -> bool {
+        self.others_here
+    }
+
+    #[cfg(test)]
+    pub fn set_access_for_test(&mut self, access: Access) {
+        self.access = access;
     }
 }
 
@@ -766,6 +797,7 @@ impl Document {
             give_up: false,
             share_later: None,
             named_saved: Default::default(),
+            raid_records_hash_cache: Default::default(),
             renamed_to: None,
             lost_on_close: false,
             catch_up: CATCH_UP_TIMEOUT,
@@ -960,19 +992,37 @@ impl Document {
     /// Named versions or branches were made, changed or deleted since the last
     /// save. The history also keeps what BAE notes by itself (names of people,
     /// automatic snapshots): not worth asking about.
+    fn cached_raid_records_hash(&self, history: &bae_sync::History) -> Option<u64> {
+        let vv = history.version();
+        if let Some((cached_vv, cached_hash)) = self.raid_records_hash_cache.borrow().as_ref()
+            && *cached_vv == vv
+        {
+            return *cached_hash;
+        }
+        let hash = raid_records_hash(history);
+        self.raid_records_hash_cache.replace(Some((vv, hash)));
+        hash
+    }
+
     fn versions_changed(&self) -> bool {
         let versions = self.versions.lock();
         if !versions.unsaved() {
             return false;
         }
-        !self.is_file() || Named::of(&versions.history) != *self.named_saved.borrow()
+        if !self.is_file() {
+            return true;
+        }
+        let raid_hash = self.cached_raid_records_hash(&versions.history);
+        Named::of_with_raid_hash(&versions.history, raid_hash) != *self.named_saved.borrow()
     }
 
     /// The history as it is now is in the project's place.
     fn mark_versions_saved(&self) {
         let mut versions = self.versions.lock();
         versions.mark_saved();
-        self.named_saved.replace(Named::of(&versions.history));
+        let raid_hash = self.cached_raid_records_hash(&versions.history);
+        self.named_saved
+            .replace(Named::of_with_raid_hash(&versions.history, raid_hash));
     }
 
     /// Shared through a hub, not through where it is.
@@ -2146,7 +2196,10 @@ impl Document {
         });
         let mut versions = self.versions.lock();
         versions.reset(history);
-        self.named_saved.replace(Named::of(&versions.history));
+        self.raid_records_hash_cache.replace(None);
+        let raid_hash = self.cached_raid_records_hash(&versions.history);
+        self.named_saved
+            .replace(Named::of_with_raid_hash(&versions.history, raid_hash));
         self.lines = lines.unwrap_or_else(|error| {
             if let Some(dir) = &dir {
                 tracing::warn!("branches of {}: {error}", dir.display());
@@ -3579,6 +3632,39 @@ impl Document {
     /// a folder as on a hub (an edit of ours like any other, once), on any
     /// line (the history is the project's); not offline, nor on a link that
     /// may not write (spec 7.5).
+    /// Read persistent raid record entries stored in `history.loro` outside the undo stack.
+    pub fn raid_record_entries(&self) -> std::collections::BTreeMap<String, String> {
+        self.versions
+            .lock()
+            .history
+            .extension_map_entries(bae_raid::RAID_RECORDS_MAP)
+    }
+
+    /// Edit persistent raid records in `history.loro` outside the undo stack.
+    ///
+    /// Refuses edits when the project is read-only. On `Ok(true)`, `history.commit`
+    /// advances `versions.history.version()`, marking versions unsaved so changes
+    /// sync through shared folders/hubs and save into `.bae` files.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn edit_raid_records<F>(&mut self, label: &str, f: F) -> Result<bool, String>
+    where
+        F: FnOnce(&bae_model::loro::LoroMap) -> Result<bool, bae_model::loro::LoroError>,
+    {
+        if self.read_only()
+            || self
+                .sharing
+                .as_ref()
+                .is_some_and(|s| s.access == Access::Read)
+        {
+            return Err(tr("This project is read-only.").to_owned());
+        }
+        let mut versions = self.versions.lock();
+        versions
+            .history
+            .edit_extension_map(bae_raid::RAID_RECORDS_MAP, &self.author, label, f)
+            .map_err(|error| error.to_string())
+    }
+
     fn publish_name(&mut self) {
         let Some(sharing) = self.sharing.as_mut() else {
             return;
@@ -5437,6 +5523,7 @@ mod tests {
             None,
             Some("timeline".to_owned()),
             "motion",
+            None,
         );
         alice
             .sharing_mut()
@@ -5503,6 +5590,7 @@ mod tests {
                 None,
                 Some("composition".to_owned()),
                 "motion",
+                None,
             )
         };
         let state = presence(&session, &alice);

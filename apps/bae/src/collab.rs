@@ -522,13 +522,18 @@ pub fn local_presence(
     just_changed: Option<(PrimPath, String)>,
     panel: Option<String>,
     workspace: &str,
+    raid_wire: Option<serde_json::Value>,
 ) -> PresenceState {
+    let mut extra = serde_json::Map::from_iter([("historyFloor".to_owned(), true.into())]);
+    if let Some(raid) = raid_wire {
+        extra.insert(bae_raid::RAID_EXTRA_KEY.to_owned(), raid);
+    }
     let mut state = PresenceState {
         user: Some(author.clone()),
         name: name.to_owned(),
         color: [color.r(), color.g(), color.b()],
         panel,
-        extra: serde_json::Map::from_iter([("historyFloor".to_owned(), true.into())]),
+        extra,
         workspace: Some(workspace.to_owned()),
         property: edited.map(|(path, attr)| PropertyRef { path, attr }),
         ..Default::default()

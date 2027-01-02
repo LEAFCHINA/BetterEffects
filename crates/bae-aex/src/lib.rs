@@ -39,6 +39,7 @@ static ADDED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::ne
 /// ([`Again::search`] looks). Each is a folder of such, or an After Effects' own.
 pub fn set_added_folders(folders: Vec<PathBuf>) {
     *ADDED.lock() = folders;
+    bae_color::lutfile::invalidate_camera_luts();
 }
 
 pub fn added_folders() -> Vec<PathBuf> {
@@ -158,7 +159,16 @@ fn searched(dirs: &bae_platform::AppDirs) -> Vec<PathBuf> {
     folders.into_iter().map(|(_, folder)| folder).collect()
 }
 
-pub use bae_aex_host::scan::{PresetFolder, installed_ae_years, prefer_ae};
+pub use bae_aex_host::scan::{PresetFolder, installed_ae_years};
+
+/// Set the preferred After Effects installation and retry missed LUT lookups if it changed.
+pub fn prefer_ae(version: &str) -> bool {
+    let changed = bae_aex_host::scan::prefer_ae(version);
+    if changed {
+        bae_color::lutfile::invalidate_camera_luts();
+    }
+    changed
+}
 
 /// The folders with animation presets of After Effects (`.ffx`): those of every
 /// After Effects of this machine, the newest first, then the folders `added` in
@@ -186,11 +196,17 @@ pub fn preset_folders(added: &[PathBuf]) -> Vec<(Whose, PresetFolder)> {
 /// Register a reader, without scanning installations during startup.
 pub fn register_camera_luts() {
     bae_effects::LumetriLut::register_camera_luts(|name| {
-        let file = format!("{name}.cube");
-        bae_aex_host::scan::camera_lut_folders(added_folders()).find_map(|dir| {
-            let path = dir.join(&file);
-            bae_color::lutfile::embed(&path).ok()
-        })
+        let files = [format!("{name}.cube"), format!("{name}.itx")];
+        let folders = bae_aex_host::scan::lut_folders(added_folders());
+        for dir in folders {
+            for file in &files {
+                let path = dir.join(file);
+                if let Ok(bytes) = bae_color::lutfile::embed(&path) {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
     });
 }
 

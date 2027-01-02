@@ -37,6 +37,7 @@ mod model_cli;
 mod pack_cli;
 mod plugin_failures;
 mod plugin_waits;
+mod raid;
 mod recent;
 #[cfg(test)]
 mod save_roundtrip;
@@ -106,6 +107,10 @@ pub fn main() -> ExitCode {
     };
     // Where footage is on this computer, which projects do not say.
     bae_model::asset::keep_in(&dirs.state.join("footage-places"));
+    // Machine-local footage path mappings and search roots (never synced into projects).
+    bae_model::asset::use_local_paths(&dirs.config.join("local-paths.json"));
+    // Machine-local raid collaboration preferences (never synced into projects).
+    bae_raid::prefs::use_raid_prefs(&dirs.config.join("raid-prefs.json"));
     bae_aex::register_camera_luts();
     let mut builder = AppBuilder::new();
     builder.insert_resource(dirs.clone());

@@ -109,6 +109,37 @@ enum Press {
     Empty,
 }
 
+// Path edits need finer movement than egui's general click-and-drag threshold.
+const PATH_DRAG_START: f32 = 1.0;
+
+impl Press {
+    fn path_hit(&self, vertices: &VertexSelection) -> Option<path_edit::Hit> {
+        match *self {
+            Self::Path(h) => Some(h),
+            Self::Whole { path, index } => Some(path_edit::Hit::Vertex { path, index }),
+            Self::Segment { path, segment } => Some(path_edit::Hit::Vertex {
+                path,
+                index: vertices.indices.first().copied().unwrap_or(segment),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn primary_button_pos(ui: &Ui, down: bool) -> Option<Pos2> {
+    ui.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                ..
+            } if *pressed == down => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 struct Marquee {
     origin: Pos2,
     /// Selection when the marquee started (kept with Shift).
@@ -135,9 +166,12 @@ pub(crate) struct SelectState {
     shift_at_press: bool,
     marquee: Option<Marquee>,
     points_marquee: Option<PointMarquee>,
+    /// Geometry captured on press so the first fine movement can update the picture.
+    armed_path: Option<PathDrag>,
     path_drag: Option<PathDrag>,
     /// Frame in which the physical button came up ahead of the event queue.
     path_up: Option<u64>,
+    committed: Option<(super::PendingPreview, PathDrag)>,
     /// Free Transform Points box.
     pub(crate) free: Option<FreeTransform>,
     /// The shape groups selected (their Timeline rows) and the last one
@@ -156,11 +190,48 @@ pub(crate) struct SelectState {
 }
 
 impl SelectState {
+    pub(super) fn sync_pending(&mut self, stage: &bae_model::Stage) {
+        if self
+            .committed
+            .as_ref()
+            .is_some_and(|(pending, _)| !pending.active(stage))
+        {
+            self.committed = None;
+        }
+        if let Some(f) = &mut self.free {
+            f.sync_pending(stage);
+        }
+    }
+
+    fn displayed_drag(&self) -> Option<&PathDrag> {
+        self.path_drag
+            .as_ref()
+            .or_else(|| self.committed.as_ref().map(|(_, d)| d))
+    }
+
+    pub(super) fn paints_outline(&self, prim: &PrimPath) -> bool {
+        self.displayed_drag().is_some_and(|d| d.includes(prim))
+            || self.free.as_ref().is_some_and(|f| &f.prim == prim)
+    }
+
+    pub(super) fn editable_previews(&self) -> Vec<EditablePath> {
+        if let Some(d) = self.displayed_drag() {
+            return d.editable_previews();
+        }
+        self.free
+            .as_ref()
+            .and_then(FreeTransform::preview_path)
+            .into_iter()
+            .collect()
+    }
+
     pub(super) fn check_capture(&mut self, ui: &Ui, session: &SharedSession) {
         let interrupted =
             (self.busy() || self.press.is_some()) && bae_ui::dock::gesture::interrupted(ui.ctx());
         let waiting = self.path_up.take();
-        if self.path_drag.is_some() && (interrupted || waiting.is_some()) {
+        if (self.path_drag.is_some() || self.armed_path.is_some())
+            && (interrupted || waiting.is_some())
+        {
             let frame = ui.ctx().cumulative_frame_nr();
             // The desktop sample is asynchronous. Let the source viewport deliver
             // the actual release on its next frame. Never synthesize a drop.
@@ -179,6 +250,7 @@ impl SelectState {
                 return;
             }
             if !ui.input(|i| i.pointer.primary_released()) {
+                self.armed_path = None;
                 self.path_drag = None;
                 self.press = None;
             }
@@ -190,6 +262,7 @@ impl SelectState {
             if let Some(points) = self.points_marquee.take() {
                 self.vertices = points.base;
             }
+            self.armed_path = None;
             self.path_drag = None;
             self.group_drags.clear();
             self.group_copy = false;
@@ -202,10 +275,31 @@ impl SelectState {
         }
     }
 
+    fn follow_path(&mut self, pos: Pos2, shift: bool, view: &View, session: &SharedSession) {
+        if let Some((_, origin)) = &self.press
+            && pos.distance(*origin) > PATH_DRAG_START
+            && let Some(d) = self.armed_path.take()
+        {
+            session.lock().stop();
+            self.path_drag = Some(d);
+            self.committed = None;
+        }
+        if let Some(d) = &mut self.path_drag {
+            d.update(view.to_comp(pos), shift);
+        }
+    }
+
     /// What is dragged goes where the hand is now. Called before the picture and its
     /// handles are made of it: [`frame`] comes after them, and they would be where the
     /// hand was a picture ago.
-    pub(super) fn follow(&mut self, ui: &Ui, resp: &Response, snapping: bool, view: &View) {
+    pub(super) fn follow(
+        &mut self,
+        ui: &Ui,
+        resp: &Response,
+        snapping: bool,
+        view: &View,
+        session: &SharedSession,
+    ) {
         let Some(pos) = resp.interact_pointer_pos().or(resp.hover_pos()) else {
             return;
         };
@@ -220,8 +314,13 @@ impl SelectState {
                 d.follow(lead, p, shift);
             }
         }
-        if let Some(d) = &mut self.path_drag {
-            d.update(p, shift);
+        if self.armed_path.is_some() || self.path_drag.is_some() {
+            self.follow_path(
+                primary_button_pos(ui, false).unwrap_or(pos),
+                shift,
+                view,
+                session,
+            );
         }
         if let Some(f) = &mut self.free
             && f.dragging()
@@ -233,24 +332,24 @@ impl SelectState {
     /// Points of a mask or shape path are being dragged, or there is the box of Free Transform
     /// Points.
     pub(super) fn path_editing(&self) -> bool {
-        self.path_drag.is_some() || self.free.is_some()
+        self.displayed_drag().is_some() || self.free.is_some()
     }
 
     /// The same, but the box only while it is dragged: open, it stops neither playback nor
     /// what is cached meanwhile.
     pub(super) fn path_dragging(&self) -> bool {
-        self.path_drag.is_some() || self.free.as_ref().is_some_and(FreeTransform::dragging)
+        self.displayed_drag().is_some() || self.free.as_ref().is_some_and(FreeTransform::previewing)
     }
 
     /// The masks or shape paths a vertex drag or free transform is changing,
     /// and their previewed values.
     pub(super) fn path_previews(&self) -> Vec<(PrimPath, BezierPath)> {
-        if let Some(d) = &self.path_drag {
+        if let Some(d) = self.displayed_drag() {
             return d.previews();
         }
         self.free
             .as_ref()
-            .filter(|f| f.dragging())
+            .filter(|f| f.previewing())
             .map(|f| (f.prim.clone(), f.preview().clone()))
             .into_iter()
             .collect()
@@ -525,7 +624,7 @@ pub(super) fn select_all(
     if let Some(prim) = sel.prim.clone()
         && let Some(p) = paths.iter().find(|p| p.prim == prim)
     {
-        let n = p.path.vertices.len();
+        let n = p.point_count();
         let all = (0..n).all(|i| sel.indices.contains(&i));
         if is_mask(stage, &prim) {
             sel.clear();
@@ -733,8 +832,8 @@ fn vertices_in(
     prefer: Option<&PrimPath>,
 ) -> Option<(PrimPath, Vec<usize>)> {
     let inside = |p: &EditablePath| -> Vec<usize> {
-        (0..p.path.vertices.len())
-            .filter(|i| r.contains(p.screen(view, *i)))
+        (0..p.point_count())
+            .filter(|i| p.control_screen(view, *i).is_some_and(|c| r.contains(c)))
             .collect()
     };
     if let Some(p) = prefer.and_then(|pr| paths.iter().find(|p| &p.prim == pr)) {
@@ -791,6 +890,7 @@ pub(super) fn frame(
 ) -> Option<Cursor> {
     if !matches!(tool, Tool::Selection | Tool::Rotation | Tool::PanBehind) {
         state.press = None;
+        state.armed_path = None;
         state.marquee = None;
         state.points_marquee = None;
         return None;
@@ -824,28 +924,31 @@ pub(super) fn frame(
     // path targeted (its vertices are squares to click, drag and marquee).
     let group_now = selected_shape_groups(stage, &session.lock(), &selected).pop();
     let targets = targeted_paths(stage, &session.lock(), &state.vertices);
-    let shape_paths = if show_paths && tool == Tool::Selection {
-        overlay::editable_paths(stage, comp, &selected, Some(prefs), Some(view))
+    let (mut paths, shape_paths): (Vec<_>, Vec<_>) = if show_paths && tool == Tool::Selection {
+        overlay::editable_paths_with_preview(
+            stage,
+            comp,
+            &selected,
+            (!alone).then_some(prefs),
+            Some(view),
+            &state.editable_previews(),
+        )
+        .into_iter()
+        .partition(|p| is_mask(stage, &p.prim))
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    let mut paths: Vec<EditablePath> = if tool == Tool::Selection && show_paths {
-        let mut v = overlay::editable_paths(stage, comp, &selected, None, Some(view));
-        v.extend(
-            shape_paths
-                .iter()
-                .filter(|p| {
-                    targets.contains(&p.prim)
-                        || group_now
-                            .as_ref()
-                            .is_some_and(|g| p.prim.as_str().starts_with(&format!("{g}/")))
-                })
-                .cloned(),
-        );
-        v
-    } else {
-        Vec::new()
-    };
+    paths.extend(
+        shape_paths
+            .iter()
+            .filter(|p| {
+                targets.contains(&p.prim)
+                    || group_now
+                        .as_ref()
+                        .is_some_and(|g| p.prim.as_str().starts_with(&format!("{g}/")))
+            })
+            .cloned(),
+    );
     // Paths of the selected group that are not being edited: dots.
     let dotted: Vec<PrimPath> = paths
         .iter()
@@ -865,9 +968,9 @@ pub(super) fn frame(
         .as_ref()
         .is_some_and(|f| !paths.iter().any(|p| p.prim == f.prim))
     {
-        for p in overlay::editable_paths(stage, comp, &selected, Some(prefs), Some(view)) {
+        for p in &shape_paths {
             if !paths.iter().any(|q| q.prim == p.prim) {
-                paths.push(p);
+                paths.push(p.clone());
             }
         }
     }
@@ -880,7 +983,14 @@ pub(super) fn frame(
         state.vertices.clear();
     }
     let hover = resp.hover_pos();
-    let pointer = resp.interact_pointer_pos().or(hover);
+    // A slow UI pass may carry the whole stroke, even a move after button-up.
+    let press_pos = pressed
+        .then(|| primary_button_pos(ui, true).or(hover))
+        .flatten();
+    let release_pos = (!primary_down)
+        .then(|| primary_button_pos(ui, false))
+        .flatten();
+    let pointer = release_pos.or(resp.interact_pointer_pos()).or(hover);
 
     // Free Transform Points: follow the model; Enter / Esc end it; the menu
     // command or a double-click on a mask path starts it.
@@ -922,13 +1032,33 @@ pub(super) fn frame(
             state.free = FreeTransform::new(p, &sel);
         }
     }
+    if state.path_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.path_drag = None;
+        state.press = None;
+    }
     if state.free.as_ref().is_some_and(|f| !f.dragging())
-        && ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))
+        && ui.input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || (!ui.ctx().text_edit_focused() && i.key_pressed(egui::Key::Enter))
+        })
     {
         state.free = None;
     }
+    // The shell may still count a fine path drag as the second click.
+    let path_motion = state.path_drag.is_some()
+        || pointer.is_some_and(|pos| {
+            if let Some(origin) = press_pos {
+                return origin.distance(pos) > PATH_DRAG_START
+                    && (path_edit::hit(&paths, &state.vertices, view, origin).is_some()
+                        || overlay::hit(&paths, view, origin).is_some());
+            }
+            state.press.as_ref().is_some_and(|(press, origin)| {
+                origin.distance(pos) > PATH_DRAG_START && press.path_hit(&state.vertices).is_some()
+            })
+        });
+    let double_clicked = !path_motion && bae_ui::clicks::double_clicked(resp);
     if tool == Tool::Selection
-        && bae_ui::clicks::double_clicked(resp)
+        && double_clicked
         && let Some(pos) = hover
         && let Some(hit) = overlay::hit(&paths, view, pos)
     {
@@ -952,7 +1082,7 @@ pub(super) fn frame(
         state.path_drag = None;
     } else if tool == Tool::Selection
         && !alone
-        && bae_ui::clicks::double_clicked(resp)
+        && double_clicked
         && let Some(pos) = hover
     {
         // AE: double-clicking a text layer edits its text (Type tool, all of it
@@ -1049,7 +1179,8 @@ pub(super) fn frame(
         if tool == Tool::Selection && alt {
             let on = match path_edit::hit(&paths, &state.vertices, view, pos) {
                 Some(
-                    path_edit::Hit::Handle { path, index, .. }
+                    path_edit::Hit::WeightHandle { path, index }
+                    | path_edit::Hit::Handle { path, index, .. }
                     | path_edit::Hit::Vertex { path, index },
                 ) => Some((path, index)),
                 None => match overlay::hit(&paths, view, pos) {
@@ -1071,11 +1202,20 @@ pub(super) fn frame(
         // AE: a click on a mask's (or edited path's) segment selects that
         // segment, also before any of its points is selected.
         if tool == Tool::Selection
-            && let Some(overlay::PathHit::Segment { path, segment, .. }) =
+            && let Some(overlay::PathHit::Segment { path, segment, t }) =
                 overlay::hit(&paths, view, pos)
             && !dotted.contains(&paths[path].prim)
         {
-            return Press::Segment { path, segment };
+            let p = &paths[path];
+            let span = if p.is_spline() {
+                overlay::spline_span_of_baked(p, segment, t).unwrap_or(segment)
+            } else {
+                segment
+            };
+            return Press::Segment {
+                path,
+                segment: span,
+            };
         }
         if matches!(tool, Tool::Selection | Tool::Rotation) {
             let quads = group_quads(state);
@@ -1142,7 +1282,7 @@ pub(super) fn frame(
 
     if let Some(pos) = deferred
         .map(|(at, _)| at)
-        .or_else(|| hover.filter(|_| pressed && resp.hovered()))
+        .or_else(|| press_pos.filter(|p| resp.rect.contains(*p)))
     {
         let on_box = match state.free.as_mut() {
             Some(f) => f.press(view, pos),
@@ -1187,7 +1327,7 @@ pub(super) fn frame(
                     select_masks(stage, &mut session.lock(), &[prim], shift);
                 } else {
                     target_path(stage, &mut session.lock(), &prim);
-                    state.vertices.indices = (0..paths[*path].path.vertices.len()).collect();
+                    state.vertices.indices = (0..paths[*path].point_count()).collect();
                     state.vertices.prim = Some(prim);
                 }
             }
@@ -1211,8 +1351,8 @@ pub(super) fn frame(
                     deselect_masks(stage, &mut session.lock());
                 }
                 let p = &paths[*path];
-                let n = p.path.vertices.len().max(1);
-                let pair = [*segment, (*segment + 1) % n];
+                let n = p.point_count().max(1);
+                let pair = [segment % n, (segment + 1) % n];
                 if state.vertices.prim.as_ref() != Some(&p.prim) || !shift {
                     state.vertices.prim = Some(p.prim.clone());
                     if !pair.iter().all(|i| state.vertices.indices.contains(i)) || !shift {
@@ -1238,8 +1378,37 @@ pub(super) fn frame(
                 .retain(|id| crate::session::group_prim(id).is_none_or(|g| !groups.contains(&g)));
         }
         state.vertices.masks = whole_masks(stage, &session.lock(), &paths);
+        state.armed_path = t.path_hit(&state.vertices).map(|hit| {
+            let (path_edit::Hit::WeightHandle { path, .. }
+            | path_edit::Hit::Handle { path, .. }
+            | path_edit::Hit::Vertex { path, .. }) = hit;
+            let lines = if alone {
+                Vec::new()
+            } else {
+                super::guides::snap_lines(
+                    stage,
+                    info,
+                    &session.lock().view_options,
+                    &bae_ui::settings::GridGuides::current(cx.resources),
+                )
+            };
+            let reach = f64::from(transform::SNAP_DISTANCE / view.scale.max(1e-6));
+            PathDrag::new(paths[path].clone(), hit, &state.vertices, view.to_comp(pos))
+                .with_weight_view(view)
+                .with_lines(lines, reach)
+                .with_others(whole_paths(&paths, &state.vertices))
+        });
         state.press = Some((t, pos));
         state.shift_at_press = shift;
+    }
+
+    // A single slow pass can contain both the press and the release.
+    // Otherwise follow() already updated the preview before rendering.
+    if state.armed_path.is_some()
+        && (primary_down || release_pos.is_some())
+        && let Some(pos) = pointer
+    {
+        state.follow_path(pos, shift, view, session);
     }
 
     // Clicks (press and release without a drag): layer selection.
@@ -1249,12 +1418,13 @@ pub(super) fn frame(
         tracing::debug!(
             target: "bae::viewer::input",
             "select click: double {}, press {:?}",
-            bae_ui::clicks::double_clicked(resp),
+            double_clicked,
             state.press
         );
     }
     if resp.clicked_by(PointerButton::Primary)
-        && !bae_ui::clicks::double_clicked(resp)
+        && state.path_drag.is_none()
+        && !double_clicked
         && let Some((press, at_press)) = state.press.clone()
     {
         let mut s = session.lock();
@@ -1270,10 +1440,10 @@ pub(super) fn frame(
             }
             Press::Segment { path, segment } if whole(path) => {
                 deselect_masks(stage, &mut s);
-                let n = paths[path].path.vertices.len().max(1);
+                let n = paths[path].point_count().max(1);
                 state.vertices = VertexSelection {
                     prim: Some(paths[path].prim.clone()),
-                    indices: vec![segment, (segment + 1) % n],
+                    indices: vec![segment % n, (segment + 1) % n],
                     masks: Vec::new(),
                 };
             }
@@ -1352,31 +1522,8 @@ pub(super) fn frame(
                     .collect();
             }
             Press::Free => {}
-            Press::Path(_) | Press::Whole { .. } => {
-                let h = match press {
-                    Press::Whole { path, index } => path_edit::Hit::Vertex { path, index },
-                    Press::Path(h) => h,
-                    _ => unreachable!(),
-                };
-                let (path_edit::Hit::Handle { path: pi, .. }
-                | path_edit::Hit::Vertex { path: pi, .. }) = h;
-                // (The composition's guides are not the layer's.)
-                let lines = match alone {
-                    true => Vec::new(),
-                    false => super::guides::snap_lines(
-                        stage,
-                        info,
-                        &session.lock().view_options,
-                        &bae_ui::settings::GridGuides::current(cx.resources),
-                    ),
-                };
-                let reach = f64::from(transform::SNAP_DISTANCE / view.scale.max(1e-6));
-                state.path_drag = Some(
-                    PathDrag::new(paths[pi].clone(), h, &state.vertices, at)
-                        .with_lines(lines, reach)
-                        .with_others(whole_paths(&paths, &state.vertices)),
-                );
-            }
+            // The fine path threshold is handled separately, before clicks.
+            Press::Path(_) | Press::Whole { .. } | Press::Segment { .. } => {}
             Press::Handle(layer, handle) => {
                 if let Some(bounds) = comp.layer(&layer).and_then(render::layer_bounds) {
                     let mut layers = vec![layer.clone()];
@@ -1569,18 +1716,6 @@ pub(super) fn frame(
                 });
             }
             Press::Empty => {}
-            Press::Segment { path, segment } => {
-                let index = state.vertices.indices.first().copied().unwrap_or(segment);
-                state.path_drag = Some(
-                    PathDrag::new(
-                        paths[path].clone(),
-                        path_edit::Hit::Vertex { path, index },
-                        &state.vertices,
-                        at,
-                    )
-                    .with_others(whole_paths(&paths, &state.vertices)),
-                );
-            }
             Press::Points => {
                 if !shift {
                     deselect_masks(stage, &mut session.lock());
@@ -1671,11 +1806,6 @@ pub(super) fn frame(
         for d in others {
             d.follow(lead, p, shift);
         }
-    }
-    if let Some(d) = state.path_drag.as_mut()
-        && let Some(pos) = pointer
-    {
-        d.update(view.to_comp(pos), shift);
     }
     if let Some(f) = state.free.as_mut()
         && f.dragging()
@@ -1773,6 +1903,7 @@ pub(super) fn frame(
             && d.changed()
         {
             d.commit(cx, session, info);
+            state.committed = Some((super::PendingPreview::new(stage, ui), d));
         }
         let drags = std::mem::take(&mut state.group_drags);
         if drags.iter().any(|d| d.changed()) {
@@ -1796,7 +1927,7 @@ pub(super) fn frame(
             }
         }
         if let Some(f) = state.free.as_mut() {
-            f.release(cx, session, info);
+            f.release(cx, session, info, ui);
         }
         if let Some(m) = state.marquee.take() {
             let mut s = session.lock();
@@ -1811,13 +1942,13 @@ pub(super) fn frame(
             untarget_paths(stage, &mut session.lock());
         }
         state.press = None;
+        state.armed_path = None;
     }
 
     // Paint: the selected shape layers' paths outlined in the label color
     // (AE), then vertices, snap guides, the hover outline.
     let moving: Option<&PrimPath> = state
-        .path_drag
-        .as_ref()
+        .displayed_drag()
         .map(|d| d.prim())
         .or(state.free.as_ref().map(|f| &f.prim));
     // AE strokes them about 1.5 pt wide.
@@ -1833,21 +1964,24 @@ pub(super) fn frame(
     if let Some(f) = &state.free {
         if let Some(p) = shown.iter_mut().find(|p| p.prim == f.prim) {
             p.path = f.preview().clone();
+            if let Some(ctrl) = f.preview_spline() {
+                p.spline = Some(ctrl.clone());
+            }
         }
         f.paint(painter, view);
     }
-    if let Some(d) = &state.path_drag {
-        let preview = d.preview();
-        if let Some(p) = shown.iter_mut().find(|p| &p.prim == d.prim()) {
-            *p = preview.clone();
+    if let Some(d) = state.displayed_drag() {
+        for preview in d.editable_previews() {
+            if let Some(p) = shown.iter_mut().find(|p| p.prim == preview.prim) {
+                *p = preview;
+                painter.extend(overlay::path_shapes(
+                    &p.path,
+                    &p.to_comp,
+                    view,
+                    egui::Stroke::new(1.0, p.color),
+                ));
+            }
         }
-        let stroke = egui::Stroke::new(1.0, preview.color);
-        painter.extend(overlay::path_shapes(
-            &preview.path,
-            &preview.to_comp,
-            view,
-            stroke,
-        ));
     }
     let motion = *key_view == KeyView::Motion && state.vertices.is_empty();
     let (dots, points): (Vec<EditablePath>, Vec<EditablePath>) = shown

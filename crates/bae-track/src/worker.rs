@@ -21,9 +21,10 @@ use std::sync::{
 
 pub enum Update {
     Frame(Frame),
-    /// Track Mask: the masks' paths at a frame, and how much what is in them looks
-    /// as it did a frame before (0 to 100, the least of them).
-    Mask(Time, Vec<(PrimPath, bae_model::BezierPath)>, f64),
+    /// Track Mask: the masks' paths (and warped spline controls) at a frame,
+    /// and how much what is in them looks as it did a frame before (0 to 100,
+    /// the least of them).
+    Mask(Time, Vec<mask::TrackedMask>, f64),
     End(Result<(), String>),
 }
 

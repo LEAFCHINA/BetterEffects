@@ -127,7 +127,7 @@ fn background_analysis_follows_motion_inside_a_precomp() {
 #[test]
 fn mask_tracking_follows_the_image_inside_the_mask() {
     let _alone = alone();
-    use bae_model::{AuthorId, BezierPath, CommandRegistry, FrameRate, PrimPath, Time, Value};
+    use bae_model::{AuthorId, CommandRegistry, FrameRate, PrimPath, Time, Value};
     use bae_ui::{PanelContext, PanelId, PanelRequests};
     use serde_json::json;
     use std::sync::Arc;
@@ -199,7 +199,7 @@ fn mask_tracking_follows_the_image_inside_the_mask() {
         },
     )
     .unwrap();
-    let mut frames: Vec<(Time, Vec<(PrimPath, BezierPath)>)> = Vec::new();
+    let mut frames: Vec<(Time, Vec<super::worker::mask::TrackedMask>)> = Vec::new();
     loop {
         match next(&job, frames.len()) {
             super::worker::Update::Mask(t, paths, _) => frames.push((t, paths)),
@@ -213,8 +213,8 @@ fn mask_tracking_follows_the_image_inside_the_mask() {
     assert_eq!(frames.len(), 4);
     for (i, (t, paths)) in frames.iter().enumerate() {
         assert_eq!(*t, Time(i as i64 * dt.0));
-        let dx = paths[0].1.vertices[0][0] - start.vertices[0][0];
-        let dy = paths[0].1.vertices[0][1] - start.vertices[0][1];
+        let dx = paths[0].path.vertices[0][0] - start.vertices[0][0];
+        let dy = paths[0].path.vertices[0][1] - start.vertices[0][1];
         assert!(
             (dx - 3. * i as f64).abs() < 0.5 && dy.abs() < 0.5,
             "frame {i}: {dx}, {dy}"

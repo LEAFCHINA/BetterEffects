@@ -62,7 +62,9 @@ mod paint;
 struct UndoEntry {
     stroke: Option<Box<paint::Stroke>>,
     label: String,
-    /// Edits that revert the step, in the order they must be applied.
+    /// Edits that revert the step, stored in reverse application order (apply
+    /// back-to-front) so merging another transaction in the same undo group
+    /// appends in amortized O(k) instead of shifting the whole vector.
     edits: Vec<(SublayerId, Revert)>,
     /// The group of the transactions that made it ([`Transaction::join_undo_group`]).
     group: Option<UndoGroup>,
@@ -70,6 +72,13 @@ struct UndoEntry {
     followed: Followed,
     /// How many renames there had been then ([`Crossed::renames`]).
     renames: usize,
+}
+
+impl UndoEntry {
+    /// The first revert edit to apply when undoing this step.
+    fn first_revert(&self) -> Option<&(SublayerId, Revert)> {
+        self.edits.last()
+    }
 }
 
 /// Joins transactions into one undo step: a transaction in a group is merged
@@ -840,7 +849,14 @@ impl Stage {
                 }
                 self.ref_index = None;
                 if !self.previewing {
-                    self.commit_layers(&touched, author, &format!("rollback: {label}"), None, &[]);
+                    self.commit_layers(
+                        &touched,
+                        author,
+                        &format!("rollback: {label}"),
+                        None,
+                        None,
+                        &[],
+                    );
                 }
                 self.in_step = false;
                 Err(e)
@@ -875,7 +891,7 @@ impl Stage {
             return;
         }
         let stack = self.undo.entry(author.clone()).or_default();
-        let edits = edits.into_iter().map(|e| (e.sublayer, e.op.into()));
+        let edits = edits.into_iter().rev().map(|e| (e.sublayer, e.op.into()));
         stack.push(UndoEntry {
             stroke: None,
             label: label.to_owned(),
@@ -908,7 +924,26 @@ impl Stage {
             EventOrigin::Redo => Some("redo"),
             _ => None,
         };
-        self.commit_layers(&touched, author, label, again, &changes);
+        let commit_group = (origin == EventOrigin::Local)
+            .then(|| group.map(|(g, _)| g))
+            .flatten();
+        let commit_label = match group {
+            Some((g, false)) if origin == EventOrigin::Local => self
+                .undo
+                .get(author)
+                .and_then(|s| s.last())
+                .filter(|last| last.group == Some(g))
+                .map_or(label, |last| last.label.as_str()),
+            _ => label,
+        };
+        self.commit_layers(
+            &touched,
+            author,
+            commit_label,
+            again,
+            commit_group,
+            &changes,
+        );
         for id in &touched {
             if let Some(layer) = self.sublayers.get_mut(id) {
                 changes.extend(layer.settle_names());
@@ -919,7 +954,7 @@ impl Stage {
             let entry = UndoEntry {
                 stroke: paint::remember(self, label, &inverse),
                 label: label.to_owned(),
-                edits: inverse.into_iter().rev().collect(),
+                edits: inverse,
                 group: group.map(|(g, _)| g),
                 followed,
                 renames: self.crossed.renames(),
@@ -932,11 +967,12 @@ impl Stage {
             let stack = push.entry(author.clone()).or_default();
             match stack.last_mut() {
                 // The group's earlier step: revert this transaction's edits
-                // first, then the earlier ones. The step keeps its name unless
-                // this transaction named it.
+                // first, then the earlier ones. Because `edits` is stored in
+                // reverse application order, appending keeps the exact LIFO
+                // undo order in amortized O(entry.edits.len()). The step keeps
+                // its name unless this transaction named it.
                 Some(last) if entry.group.is_some() && last.group == entry.group => {
-                    // (In place: one click can be a command for each of hundreds of layers.)
-                    last.edits.splice(0..0, entry.edits);
+                    last.edits.extend(entry.edits);
                     last.stroke = None;
                     last.followed.extend(entry.followed);
                     if group.is_some_and(|(_, named)| named) {
@@ -963,33 +999,37 @@ impl Stage {
 
     /// Commit the step's edits in each sublayer it touched. Loro merges a
     /// person's consecutive commits with the same message into one change;
-    /// `at` (a hash of what `changes` touched) keeps that to steps on the
-    /// same properties (the steps of a drag), so other steps stay commits of
-    /// their own in the history (Window ▸ Activity Log lists each).
+    /// `at` keeps that to steps on the same properties (the steps of a drag) or
+    /// transactions belonging to the same [`UndoGroup`], so other steps stay
+    /// commits of their own in the history (Window ▸ Activity Log lists each).
     fn commit_layers(
         &self,
         touched: &[SublayerId],
         author: &AuthorId,
         label: &str,
         again: Option<&str>,
+        group: Option<UndoGroup>,
         changes: &[Change],
     ) {
         if touched.is_empty() {
             return;
         }
-        let at = {
-            use std::hash::{Hash, Hasher};
-            let mut h = rustc_hash::FxHasher::default();
-            for c in changes {
-                match c {
-                    Change::AttrChanged { path, attr, .. } => {
-                        (0u8, path, attr.as_str()).hash(&mut h)
+        let at = match group {
+            Some(g) => format!("g{:x}", g.0),
+            None => {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                for c in changes {
+                    match c {
+                        Change::AttrChanged { path, attr, .. } => {
+                            (0u8, path, attr.as_str()).hash(&mut h)
+                        }
+                        Change::PrimMoved { from, to } => (1u8, from, to.as_str()).hash(&mut h),
+                        other => (2u8, other.path(), "").hash(&mut h),
                     }
-                    Change::PrimMoved { from, to } => (1u8, from, to.as_str()).hash(&mut h),
-                    other => (2u8, other.path(), "").hash(&mut h),
                 }
+                format!("{:x}", h.finish())
             }
-            format!("{:x}", h.finish())
         };
         let mut message = serde_json::json!({ "author": author, "label": label, "at": at });
         if paint::brush(label) {
@@ -1060,6 +1100,7 @@ impl Stage {
         if undo && let Some(edits) = entry.spare(self) {
             entry.edits = edits;
         }
+        entry.edits.reverse();
         let names = self.names_given_back(&entry.edits);
         let mut inverse = Vec::new();
         let mut changes = Vec::new();

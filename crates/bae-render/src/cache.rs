@@ -618,13 +618,22 @@ impl<T> FrameCache<T> {
         {
             return self.entries.keys().cloned().collect();
         }
-        let created: Vec<(&PrimPath, PrimPath, TimeRange)> = event
+        let created: Vec<(&PrimPath, PrimPath, Option<&str>, TimeRange)> = event
             .changes
             .iter()
             .filter_map(|c| match c {
                 Change::PrimCreated { path } => {
                     let range = span(path)?;
-                    Some((path, path.parent()?.parent()?, range))
+                    let owner = mask_owning_layer_str(path.as_str());
+                    let comp = match owner {
+                        Some(layer) => {
+                            let layers_folder = layer.rsplit_once('/')?.0;
+                            let comp_str = layers_folder.rsplit_once('/')?.0;
+                            PrimPath::new(comp_str).ok()?
+                        }
+                        None => path.parent()?.parent()?,
+                    };
+                    Some((path, comp, owner, range))
                 }
                 _ => None,
             })
@@ -641,16 +650,31 @@ impl<T> FrameCache<T> {
             let index = (event.changes.len() > 8).then(|| Places::of(paths));
             let on = |c| {
                 let at = Change::path(c).self_and_ancestors();
-                match at.filter_map(|p| new.get(p)).min().map(|&i| &created[i]) {
-                    Some((_, comp, range)) => Touch::At {
-                        deps: match &index {
-                            Some(index) => index.at(comp).to_vec(),
-                            None => places(paths, |p| p == comp),
-                        },
-                        range: *range,
-                        switch: false,
-                    },
-                    None => match &index {
+                let created_hit = at.filter_map(|p| new.get(p)).min().map(|&i| &created[i]);
+                match created_hit {
+                    // When the owning layer of a newly created mask is already
+                    // recorded in `paths`, defer to `Touch::of`/`looked_up` so
+                    // per-frame inertness (`Dependency::INACTIVE`) and narrow
+                    // attribute time ranges are respected. When the owning layer
+                    // is not yet in `paths` (e.g. a layer created after the
+                    // frame was cached), narrow to its comp-time span instead of
+                    // falling through to `Touch::All`.
+                    Some((_, comp, owner, range))
+                        if owner.is_none_or(|layer| match &index {
+                            Some(index) => !index.at.contains_key(layer),
+                            None => !paths.iter().any(|p| p.as_str() == layer),
+                        }) =>
+                    {
+                        Touch::At {
+                            deps: match &index {
+                                Some(index) => index.at(comp).to_vec(),
+                                None => places(paths, |p| p == comp),
+                            },
+                            range: *range,
+                            switch: false,
+                        }
+                    }
+                    _ => match &index {
                         Some(index) => Touch::looked_up(c, index),
                         None => Touch::of(c, paths),
                     },
@@ -733,7 +757,21 @@ impl Touch {
                 }
             }
             Change::PrimMoved { from, to } => {
+                if let Some(layer) = mask_owning_layer_str(from.as_str())
+                    && mask_owning_layer_str(to.as_str()) == Some(layer)
+                    && paths.iter().any(|p| p.as_str() == layer)
+                {
+                    return Touch::Shown(places(paths, |p| is_prefix_str(layer, p.as_str())));
+                }
                 Touch::All(paths.iter().any(|p| related(p, from) || related(p, to)))
+            }
+            // Creating or removing a mask under an existing layer changes only
+            // frames where that layer is shown (not inert).
+            Change::PrimCreated { path } | Change::PrimRemoved { path }
+                if let Some(layer) = mask_owning_layer_str(path.as_str())
+                    && paths.iter().any(|p| p.as_str() == layer) =>
+            {
+                Touch::Shown(places(paths, |p| is_prefix_str(layer, p.as_str())))
             }
             // A removed layer changes only the frames it showed in (AE).
             Change::PrimRemoved { path } if paths.contains(path) => {
@@ -755,7 +793,21 @@ impl Touch {
                     switch: itself && Dependency::SWITCHES.contains(&attr.as_str()),
                 }
             }
-            Change::PrimMoved { from, to } => Touch::All(paths.related(from) || paths.related(to)),
+            Change::PrimMoved { from, to } => {
+                if let Some(layer) = mask_owning_layer_str(from.as_str())
+                    && mask_owning_layer_str(to.as_str()) == Some(layer)
+                    && paths.at.contains_key(layer)
+                {
+                    return Touch::Shown(paths.below.get(layer).cloned().unwrap_or_default());
+                }
+                Touch::All(paths.related(from) || paths.related(to))
+            }
+            Change::PrimCreated { path } | Change::PrimRemoved { path }
+                if let Some(layer) = mask_owning_layer_str(path.as_str())
+                    && paths.at.contains_key(layer) =>
+            {
+                Touch::Shown(paths.below.get(layer).cloned().unwrap_or_default())
+            }
             Change::PrimRemoved { path } if !paths.at(path).is_empty() => {
                 Touch::Shown(paths.below.get(path.as_str()).cloned().unwrap_or_default())
             }
@@ -828,6 +880,32 @@ impl<'a> Places<'a> {
 
 fn related(a: &PrimPath, b: &PrimPath) -> bool {
     a.is_prefix_of(b) || b.is_prefix_of(a)
+}
+
+/// If `path` is a layer's `masks` container or any descendant of it
+/// (`<comp>/layers/<layer>/masks[/...]`), returns `<comp>/layers/<layer>`.
+fn mask_owning_layer_str(path: &str) -> Option<&str> {
+    let mut cur = path;
+    while let Some((parent, name)) = cur.rsplit_once('/') {
+        if name == "masks"
+            && let Some((layers, layer_name)) = parent.rsplit_once('/')
+            && !layer_name.is_empty()
+            && let Some((comp, layers_name)) = layers.rsplit_once('/')
+            && layers_name == "layers"
+            && !comp.is_empty()
+        {
+            return Some(parent);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn is_prefix_str(prefix: &str, path: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl<T> Drop for FrameCache<T> {
@@ -1271,5 +1349,277 @@ mod tests {
         assert!(!cache.contains(&key(9)), "larger than the budget");
         cache.set_budget(10);
         assert_eq!(cache.stats().entries, 1);
+    }
+
+    #[test]
+    fn mask_owning_layer_identifies_only_layer_masks_subtrees() {
+        assert_eq!(
+            mask_owning_layer_str("/comps/main/layers/a/masks"),
+            Some("/comps/main/layers/a")
+        );
+        assert_eq!(
+            mask_owning_layer_str("/comps/main/layers/a/masks/m1"),
+            Some("/comps/main/layers/a")
+        );
+        assert_eq!(
+            mask_owning_layer_str("/comps/main/layers/a/masks/m1/sub"),
+            Some("/comps/main/layers/a")
+        );
+        assert_eq!(
+            mask_owning_layer_str("/comps/main/layers/masks/masks"),
+            Some("/comps/main/layers/masks")
+        );
+        assert_eq!(mask_owning_layer_str("/comps/main/layers/masks"), None);
+        assert_eq!(mask_owning_layer_str("/comps/main/layers/a"), None);
+        assert_eq!(
+            mask_owning_layer_str("/comps/main/layers/a/contents/masks/shape"),
+            None
+        );
+        assert_eq!(mask_owning_layer_str("/layers/a/masks/m1"), None);
+    }
+
+    /// Creating, removing, or reordering masks narrows invalidation to frames
+    /// where the owning layer is active (including matte/nested-comp active
+    /// frames) instead of wiping the entire comp cache.
+    #[test]
+    fn mask_creation_and_removal_narrow_to_active_layer_frames() {
+        // Layer `a` is active only at t=100, 200; inert at t=0, 300, 400.
+        let make_cache = || {
+            let mut cache = FrameCache::new(1_000);
+            for t in [0, 100, 200, 300, 400] {
+                let mut d = deps(t);
+                if !(100..=200).contains(&t) {
+                    d[1].time = Dependency::INACTIVE;
+                }
+                cache.insert(key(t), t as u32, 10, d, 0);
+            }
+            cache
+        };
+
+        // PrimCreated for `masks` folder and `masks/m1` + initial AttrChanged
+        // (even without a `span` closure!) drops only frames 100, 200.
+        let mut cache = make_cache();
+        let ev = event(vec![
+            Change::PrimCreated {
+                path: p("/comps/main/layers/a/masks"),
+            },
+            Change::PrimCreated {
+                path: p("/comps/main/layers/a/masks/m1"),
+            },
+            Change::AttrChanged {
+                path: p("/comps/main/layers/a/masks/m1"),
+                attr: "path".into(),
+                range: TimeRange::ALL,
+            },
+        ]);
+        assert_eq!(cache.invalidate(&ev), 2);
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 300, 400].map(Time::from_flicks)
+        );
+
+        // Large-event path (`Places` index, > 8 changes) must match `Touch::of`.
+        let mut cache = make_cache();
+        let many: Vec<Change> = (0..12)
+            .map(|i| Change::PrimCreated {
+                path: p(&format!("/comps/main/layers/a/masks/m{i}")),
+            })
+            .collect();
+        assert_eq!(cache.invalidate(&event(many)), 2);
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 300, 400].map(Time::from_flicks)
+        );
+
+        // Hidden/inert layer across all frames keeps 100% of cached frames,
+        // even when `span` reports the layer's full comp range.
+        let mut cache = FrameCache::new(1_000);
+        for t in [0, 100, 200, 300, 400] {
+            let mut d = deps(t);
+            d[1].time = Dependency::INACTIVE;
+            cache.insert(key(t), t as u32, 10, d, 0);
+        }
+        assert_eq!(
+            cache.invalidate_with(&ev, |_| Some(TimeRange::new(
+                Time::ZERO,
+                Time::from_flicks(500)
+            ))),
+            0
+        );
+        assert_eq!(cache.stats().entries, 5);
+
+        // An expression reading a frame still invalidates even on an inert layer.
+        cache.set_reads(&key(300), Arc::new(bae_anim::FrameReads::untracked()));
+        assert_eq!(cache.invalidate(&ev), 1);
+        assert!(!cache.contains(&key(300)));
+
+        // Mask created on a brand-new layer `b` (not yet recorded in cached
+        // frames' deps) uses `span` to invalidate only `[100, 250)`.
+        let mut cache = filled();
+        let mask_on_new = event(vec![
+            Change::PrimCreated {
+                path: p("/comps/main/layers/b/masks"),
+            },
+            Change::PrimCreated {
+                path: p("/comps/main/layers/b/masks/m1"),
+            },
+            Change::AttrChanged {
+                path: p("/comps/main/layers/b/masks/m1"),
+                attr: "path".into(),
+                range: TimeRange::ALL,
+            },
+        ]);
+        let span = TimeRange::new(Time::from_flicks(100), Time::from_flicks(250));
+        assert_eq!(cache.invalidate_with(&mask_on_new, |_| Some(span)), 2);
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 300, 400].map(Time::from_flicks)
+        );
+
+        // Without `span` for a layer absent from deps, falls back conservatively
+        // to invalidating the comp (zero stale frames).
+        let mut cache = filled();
+        assert_eq!(cache.invalidate(&mask_on_new), 5);
+
+        // Removing or reordering a mask on an existing layer narrows to active frames.
+        let mut cache = make_cache();
+        assert_eq!(
+            cache.invalidate(&event(vec![Change::PrimRemoved {
+                path: p("/comps/main/layers/a/masks/m1"),
+            }])),
+            2
+        );
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 300, 400].map(Time::from_flicks)
+        );
+
+        let mut cache = make_cache();
+        assert_eq!(
+            cache.invalidate(&event(vec![Change::PrimMoved {
+                from: p("/comps/main/layers/a/masks/m1"),
+                to: p("/comps/main/layers/a/masks/m1"),
+            }])),
+            2
+        );
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 300, 400].map(Time::from_flicks)
+        );
+
+        // Nested precomp: frames where the precomp is inactive are preserved;
+        // frames where the precomp and its inner layer are active are invalidated.
+        let mut cache = FrameCache::new(1_000);
+        cache.insert(
+            key(0),
+            0,
+            10,
+            vec![
+                Dependency {
+                    path: p("/comps/main"),
+                    time: Time::ZERO,
+                },
+                Dependency {
+                    path: p("/comps/main/layers/pre"),
+                    time: Dependency::INACTIVE,
+                },
+            ],
+            0,
+        );
+        cache.insert(
+            key(100),
+            100,
+            10,
+            vec![
+                Dependency {
+                    path: p("/comps/main"),
+                    time: Time::from_flicks(100),
+                },
+                Dependency {
+                    path: p("/comps/main/layers/pre"),
+                    time: Time::from_flicks(100),
+                },
+                Dependency {
+                    path: p("/comps/pre"),
+                    time: Time::from_flicks(100),
+                },
+                Dependency {
+                    path: p("/comps/pre/layers/inner"),
+                    time: Dependency::INACTIVE,
+                },
+            ],
+            0,
+        );
+        cache.insert(
+            key(200),
+            200,
+            10,
+            vec![
+                Dependency {
+                    path: p("/comps/main"),
+                    time: Time::from_flicks(200),
+                },
+                Dependency {
+                    path: p("/comps/main/layers/pre"),
+                    time: Time::from_flicks(200),
+                },
+                Dependency {
+                    path: p("/comps/pre"),
+                    time: Time::from_flicks(200),
+                },
+                Dependency {
+                    path: p("/comps/pre/layers/inner"),
+                    time: Time::from_flicks(50),
+                },
+            ],
+            0,
+        );
+        let nested_mask = event(vec![Change::PrimCreated {
+            path: p("/comps/pre/layers/inner/masks/m1"),
+        }]);
+        assert_eq!(cache.invalidate(&nested_mask), 1);
+        assert_eq!(
+            cache.cached_times(&p("/comps/main")),
+            [0, 100].map(Time::from_flicks)
+        );
+    }
+
+    #[test]
+    fn mask_touch_of_matches_looked_up() {
+        let paths = vec![
+            p("/comps/main"),
+            p("/comps/main/layers/a"),
+            p("/comps/main/layers/a/custom"),
+            p("/comps/main/layers/b"),
+        ];
+        let index = Places::of(&paths);
+        for change in [
+            Change::PrimCreated {
+                path: p("/comps/main/layers/a/masks"),
+            },
+            Change::PrimCreated {
+                path: p("/comps/main/layers/a/masks/m1"),
+            },
+            Change::PrimCreated {
+                path: p("/comps/main/layers/missing/masks/m1"),
+            },
+            Change::PrimRemoved {
+                path: p("/comps/main/layers/a/masks/m1"),
+            },
+            Change::PrimMoved {
+                from: p("/comps/main/layers/a/masks/m1"),
+                to: p("/comps/main/layers/a/masks/m1"),
+            },
+            Change::PrimMoved {
+                from: p("/comps/main/layers/a/masks/m1"),
+                to: p("/comps/main/layers/b/masks/m1"),
+            },
+        ] {
+            assert_eq!(
+                format!("{:?}", Touch::of(&change, &paths)),
+                format!("{:?}", Touch::looked_up(&change, &index)),
+                "{change:?}"
+            );
+        }
     }
 }

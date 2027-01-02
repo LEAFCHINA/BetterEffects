@@ -70,7 +70,7 @@ pub fn unseen_owner() -> usize {
 /// A modeless editor in the calling runner still needs Windows messages.
 #[cfg(windows)]
 pub fn editor_open() -> bool {
-    bae_platform::unseen::window_of(std::process::id(), false, &[]).is_some()
+    bae_platform::unseen::window_of_tree(std::process::id(), false, &[]).is_some()
 }
 
 /// Whether the user is to see the windows of the process that starts for `plugin` now.
@@ -144,6 +144,28 @@ impl Open {
     }
 }
 
+#[cfg(any(windows, test))]
+fn should_bring_forward(
+    new: bool,
+    host_pid: u32,
+    runner_pid: u32,
+    owner_pid: u32,
+    window_id: usize,
+    foreground: Option<(u32, usize)>,
+) -> bool {
+    if !new {
+        return false;
+    }
+    match foreground {
+        None => true,
+        Some((_, front_id)) if front_id == window_id => false,
+        Some((front_pid, _)) if front_pid == owner_pid => false,
+        Some((front_pid, _)) if front_pid == host_pid => true,
+        Some((front_pid, _)) if front_pid == runner_pid && owner_pid != runner_pid => true,
+        Some(_) => false,
+    }
+}
+
 #[cfg(windows)]
 impl Open {
     /// How often it is looked for windows.
@@ -164,7 +186,7 @@ impl Open {
     /// Looks at what the process `pid` of `plugin` has open. Whether the user is to see it
     /// and does not: they said so, or as `shows` has it.
     pub(crate) fn look(&mut self, pid: u32, plugin: &Path, unseen: bool, shows: Shows) -> bool {
-        use bae_platform::unseen::{bring_forward, is_in_front, window_of};
+        use bae_platform::unseen::{bring_forward, foreground_owner, window_of_tree};
         let now = Instant::now();
         let lately = |t: Instant| now.duration_since(t) < Self::EVERY;
         if CHANGED.get().is_none() || self.looked.is_some_and(lately) {
@@ -175,7 +197,7 @@ impl Open {
         // while it is open. Neither means the window has gone away.
         let clicked = !unseen && matches!(shows, Shows::AtOnce);
         let skip = if clicked { &[][..] } else { &self.known[..] };
-        let Some(window) = window_of(pid, unseen, skip) else {
+        let Some((owner_pid, window)) = window_of_tree(pid, unseen, skip) else {
             *lock(&self.editor.0) = None;
             (self.since, self.waits) = (None, None);
             return false;
@@ -186,12 +208,19 @@ impl Open {
         self.since = Some((since, window.id));
         if !unseen {
             if clicked {
-                *lock(&self.editor.0) = Some((pid, window.id));
+                *lock(&self.editor.0) = Some((owner_pid, window.id));
             }
             // (One that is in front already is not put there: BAE could not take the front back
             // when the plug-in hangs, to ask about it.)
-            if new && !is_in_front(window.id) {
-                bring_forward(pid, window.id);
+            if should_bring_forward(
+                new,
+                std::process::id(),
+                pid,
+                owner_pid,
+                window.id,
+                foreground_owner(),
+            ) {
+                bring_forward(owner_pid, window.id);
             }
             return false;
         }
@@ -241,6 +270,97 @@ fn changed() {
     if let Some(changed) = CHANGED.get() {
         changed();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn should_bring_forward_protects_child_editors_and_other_apps() {
+    let (host, runner, child, other) = (100, 200, 300, 999);
+    let (modal_hwnd, child_hwnd, sub_hwnd, other_hwnd) = (10, 20, 30, 90);
+
+    // Already known window: never re-raise.
+    assert!(!should_bring_forward(
+        false,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((host, other_hwnd))
+    ));
+    // Nobody owns foreground (splash-to-editor transition): raise.
+    assert!(should_bring_forward(
+        true, host, runner, child, child_hwnd, None
+    ));
+    // Target window is already foreground.
+    assert!(!should_bring_forward(
+        true,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((child, child_hwnd))
+    ));
+    // Same process already foreground (e.g., Mocha's own Preferences/Export sub-dialog).
+    assert!(!should_bring_forward(
+        true,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((child, sub_hwnd))
+    ));
+    // BAE host is foreground: raise newly opened editor or child Mocha UI.
+    assert!(should_bring_forward(
+        true,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((host, other_hwnd))
+    ));
+    assert!(should_bring_forward(
+        true,
+        host,
+        runner,
+        runner,
+        modal_hwnd,
+        Some((host, other_hwnd))
+    ));
+    // Runner's modal is foreground while child Mocha UI opened behind it: raise child Mocha.
+    assert!(should_bring_forward(
+        true,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((runner, modal_hwnd))
+    ));
+    // Child Mocha is foreground while runner modal was picked: never steal focus from Mocha.
+    assert!(!should_bring_forward(
+        true,
+        host,
+        runner,
+        runner,
+        modal_hwnd,
+        Some((child, child_hwnd))
+    ));
+    // Unrelated user app is foreground: never steal focus.
+    assert!(!should_bring_forward(
+        true,
+        host,
+        runner,
+        child,
+        child_hwnd,
+        Some((other, other_hwnd))
+    ));
+    assert!(!should_bring_forward(
+        true,
+        host,
+        runner,
+        runner,
+        modal_hwnd,
+        Some((other, other_hwnd))
+    ));
 }
 
 #[cfg(all(test, windows))]

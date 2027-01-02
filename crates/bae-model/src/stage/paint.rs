@@ -79,7 +79,7 @@ impl Stroke {
 impl UndoEntry {
     pub(super) fn spare(&self, stage: &Stage) -> Option<Vec<Step>> {
         let stroke = self.stroke.as_ref()?;
-        let (key, edit) = &self.edits[0];
+        let (key, edit) = self.first_revert()?;
         let Op::SetValue { attr, value, .. } = &edit.op else {
             return None;
         };
@@ -96,6 +96,8 @@ impl UndoEntry {
             for op in ops(path, attr, [data, modes]) {
                 edits.push((key.clone(), op.into()));
             }
+            // Match `UndoEntry::edits` storage order (reverse application order).
+            edits.reverse();
         }
         Some(edits)
     }
@@ -129,7 +131,7 @@ impl Stage {
         let mut groups: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for entry in self.undo.values_mut().flatten() {
             if let Some(stroke) = &mut entry.stroke
-                && let Some((id, edit)) = entry.edits.first()
+                && let Some((id, edit)) = entry.edits.last()
                 && id == key
                 && let Op::SetValue { attr, .. } = &edit.op
                 && let Some(node) = layer.reverts(edit)

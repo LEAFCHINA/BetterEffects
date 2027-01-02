@@ -683,16 +683,27 @@ fn memory_prefs(resources: &Resources) -> (i64, i64, bool) {
         })
 }
 
-/// Where a layer the project just gained shows, in its comp's time (AE
-/// redraws only those frames); `None` for other prims and for a soloed
-/// layer, which hides the comp's other layers everywhere.
+/// Where a layer (or a mask created under a layer) the project just gained
+/// shows, in its comp's time (AE redraws only those frames); `None` for other
+/// prims and for a soloed layer, which hides the comp's other layers everywhere.
 fn new_layer_span(stage: &Stage, path: &PrimPath) -> Option<TimeRange> {
     let view = stage.prim(path)?;
-    let solo = bae_motion::query::static_value(&view, "solo").and_then(|v| v.as_bool());
-    if !view.is_a(&bae_model::PrimType::LAYER) || solo == Some(true) {
+    let layer = if view.is_a(&bae_model::PrimType::LAYER) {
+        path.clone()
+    } else {
+        let layer = bae_motion::query::owning_layer(stage, path)?;
+        let masks = layer.child("masks").ok()?;
+        if path != &masks && !masks.is_ancestor_of(path) {
+            return None;
+        }
+        layer
+    };
+    let layer_view = stage.prim(&layer)?;
+    let solo = bae_motion::query::static_value(&layer_view, "solo").and_then(|v| v.as_bool());
+    if solo == Some(true) {
         return None;
     }
-    let timing = bae_motion::query::layer_timing(stage, path);
+    let timing = bae_motion::query::layer_timing(stage, &layer);
     Some(TimeRange::new(timing.in_point, timing.out_point))
 }
 
@@ -4637,5 +4648,93 @@ mod tests {
         assert!(fresh.take().is_none(), "still drawn");
         std::thread::sleep(REUSE_AFTER);
         assert!(fresh.take().is_some());
+    }
+
+    #[test]
+    fn new_layer_span_covers_masks_under_non_soloed_layers() {
+        let mut stage = Stage::new();
+        let author = bae_model::AuthorId::new("user:test").unwrap();
+        let in_t = Time::from_seconds(2.0);
+        let out_t = Time::from_seconds(5.0);
+        stage
+            .transact(&author, "setup", |tx| {
+                for (path, kind) in [
+                    ("/comps", bae_model::PrimType::FOLDER),
+                    ("/comps/main", bae_model::PrimType::COMP),
+                    ("/comps/main/layers", bae_model::PrimType::FOLDER),
+                    ("/comps/main/layers/a", bae_model::PrimType::LAYER),
+                    ("/comps/main/layers/a/masks", bae_model::PrimType::FOLDER),
+                    ("/comps/main/layers/a/masks/m1", bae_model::PrimType::MASK),
+                    ("/comps/main/layers/a/effects", bae_model::PrimType::FOLDER),
+                    (
+                        "/comps/main/layers/a/effects/fx1",
+                        bae_model::PrimType::EFFECT,
+                    ),
+                ] {
+                    tx.apply(bae_model::Op::CreatePrim {
+                        path: PrimPath::new(path)?,
+                        specifier: bae_model::Specifier::Def,
+                        prim_type: Some(kind),
+                        index: None,
+                    })?;
+                }
+                tx.apply(bae_model::Op::SetValue {
+                    path: PrimPath::new("/comps/main/layers/a")?,
+                    attr: "in_point".into(),
+                    value: Some(bae_model::Value::Time(in_t)),
+                })?;
+                tx.apply(bae_model::Op::SetValue {
+                    path: PrimPath::new("/comps/main/layers/a")?,
+                    attr: "out_point".into(),
+                    value: Some(bae_model::Value::Time(out_t)),
+                })
+            })
+            .unwrap();
+
+        let expected = Some(TimeRange::new(in_t, out_t));
+        assert_eq!(
+            new_layer_span(&stage, &PrimPath::new("/comps/main/layers/a").unwrap()),
+            expected
+        );
+        assert_eq!(
+            new_layer_span(
+                &stage,
+                &PrimPath::new("/comps/main/layers/a/masks").unwrap()
+            ),
+            expected
+        );
+        assert_eq!(
+            new_layer_span(
+                &stage,
+                &PrimPath::new("/comps/main/layers/a/masks/m1").unwrap()
+            ),
+            expected
+        );
+        // Effects are not narrowed here.
+        assert_eq!(
+            new_layer_span(
+                &stage,
+                &PrimPath::new("/comps/main/layers/a/effects/fx1").unwrap()
+            ),
+            None
+        );
+
+        // Soloed owning layer still falls back to `None`.
+        stage
+            .transact(&author, "solo", |tx| {
+                tx.apply(bae_model::Op::SetValue {
+                    path: PrimPath::new("/comps/main/layers/a")?,
+                    attr: "solo".into(),
+                    value: Some(bae_model::Value::Bool(true)),
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            new_layer_span(
+                &stage,
+                &PrimPath::new("/comps/main/layers/a/masks/m1").unwrap()
+            ),
+            None
+        );
     }
 }

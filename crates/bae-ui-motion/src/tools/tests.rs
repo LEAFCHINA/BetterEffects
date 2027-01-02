@@ -228,3 +228,49 @@ fn shortcuts_parse_and_do_not_clash() {
     chords.dedup();
     assert_eq!(chords.len(), b.len(), "two tool actions share a chord");
 }
+
+#[test]
+fn tool_options_defaults_spline_mode_for_legacy_json() {
+    use bae_motion::spline::SplineMode;
+    let legacy = serde_json::json!({
+        "stroke_width": 4.0,
+        "roto_bezier": true
+    });
+    let opts: ToolOptions = serde_json::from_value(legacy).unwrap();
+    assert_eq!(opts.spline_mode, SplineMode::Bezier);
+    assert_eq!(opts.stroke_width, 4.0);
+    assert!(opts.roto_bezier);
+
+    let mut t = ToolState::default();
+    t.options.spline_mode = SplineMode::XSpline;
+    let saved = t.save();
+    let mut restored = ToolState::default();
+    restored.load(&saved);
+    assert_eq!(restored.options.spline_mode, SplineMode::XSpline);
+}
+
+#[test]
+fn cycle_spline_mode_action_rotates_all_modes() {
+    use bae_motion::spline::SplineMode;
+    let stage = bae_model::Stage::new();
+    let author = bae_model::AuthorId::new("user:test").unwrap();
+    let mut resources = bae_app::Resources::new();
+    let tools = SharedTools::default();
+    resources.insert(tools.clone());
+    let pid = bae_ui::PanelId::new("composition");
+    let mut requests = bae_ui::PanelRequests::default();
+    let handler = ToolActions;
+    let expected = [SplineMode::BSpline, SplineMode::XSpline, SplineMode::Bezier];
+    for want in expected {
+        let mut cx = bae_ui::PanelContext::new(
+            &pid,
+            "Composition",
+            &stage,
+            &author,
+            &resources,
+            &mut requests,
+        );
+        assert!(handler.handle(&Invocation::new(ids::CYCLE_SPLINE_MODE), &mut cx));
+        assert_eq!(tools.lock().options.spline_mode, want);
+    }
+}

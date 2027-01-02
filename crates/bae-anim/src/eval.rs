@@ -951,7 +951,10 @@ pub(crate) struct CompiledLayer {
     pub(crate) track_matte_layer: Option<usize>,
     pub(crate) auto_orient: AutoOrient,
     pub(crate) transform: CompiledTransform,
-    pub(crate) masks: Vec<CompiledMask>,
+    pub(crate) masks: Vec<Arc<CompiledMask>>,
+    /// The mask whose mode was forced to `"none"` because a legacy text layer
+    /// ran along it; tracked so [`Before`] knows when that changes.
+    mask_along: Option<PrimPath>,
     pub(crate) effects: Vec<CompiledEffect>,
     layer_styles: Option<CompiledEffect>,
     /// Layer markers, by layer time (expressions' `thisLayer.marker`).
@@ -1329,11 +1332,14 @@ fn expression_flags(layers: &[Arc<CompiledLayer>]) -> (bool, bool) {
 /// one now, with all that is in it.
 type Dirty = (PrimPath, bool);
 
-/// The contents a layer was compiled to, and what changed in it since. All else of them is used
-/// again: a drawing of a thousand groups is one layer, and a point moved in one of them, or one
-/// more, is not to cost what the drawing does.
+/// The contents and masks a layer was compiled to, and what changed in it since.
+/// All else of them is used again: a drawing of a thousand groups or a layer with
+/// dozens of tracked masks is one layer, and editing one of them is not to cost
+/// recompiling every untouched group or mask.
 struct Before<'d> {
     contents: Vec<Arc<CompiledPrim>>,
+    masks: Vec<Arc<CompiledMask>>,
+    mask_along: Option<PrimPath>,
     changed: Changed<'d>,
 }
 
@@ -1356,6 +1362,8 @@ impl<'d> Before<'d> {
         }
         Before {
             contents: layer.contents.clone(),
+            masks: layer.masks.clone(),
+            mask_along: layer.mask_along.clone(),
             changed,
         }
     }
@@ -1756,46 +1764,12 @@ fn compile_layer(
     let along = (kind == LayerKind::Text && !setting_bool(v, lt, l::TEXT_PATH_MASK_MODE))
         .then(|| setting_ref(v, l::TEXT_PATH))
         .flatten();
-    let masks = child_prims(l::MASKS)
-        .into_iter()
-        .filter_map(|mp| {
-            let mv = stage.prim(&mp)?;
-            if !mv.is_a(&PrimType::MASK) {
-                return None;
-            }
-            let mt = &PrimType::MASK;
-            let mty = Some(mt);
-            Some(CompiledMask {
-                name: mv
-                    .value(schema::effect::NAME)
-                    .and_then(Value::as_str)
-                    .unwrap_or(mv.name())
-                    .to_owned(),
-                mode: match along.as_ref() == Some(&mp) {
-                    true => "none".into(),
-                    false => setting_str(&mv, mt, mk::MODE).unwrap_or_else(|| "add".into()),
-                },
-                inverted: setting_bool(&mv, mt, mk::INVERTED),
-                shape: Prop::read(
-                    &mv,
-                    mty,
-                    mk::PATH,
-                    Value::Bezier(BezierPath::default().into()),
-                ),
-                feather: Prop::read(&mv, mty, mk::FEATHER, Value::Vec2([0.0; 2])),
-                opacity: Prop::read(&mv, mty, mk::OPACITY, Value::Float(100.0)),
-                expansion: Prop::read(&mv, mty, mk::EXPANSION, Value::Float(0.0)),
-                linear_falloff: setting_str(&mv, mt, "feather_falloff").as_deref()
-                    == Some("linear"),
-                motion_blur: match setting_str(&mv, mt, "motion_blur").as_deref() {
-                    Some("on") => crate::evaluated::MaskMotionBlur::On,
-                    Some("off") => crate::evaluated::MaskMotionBlur::Off,
-                    _ => crate::evaluated::MaskMotionBlur::SameAsLayer,
-                },
-                path: mp,
-            })
-        })
-        .collect();
+    let masks_folder = lpath.child(l::MASKS).ok();
+    let masks_before = before.as_ref().filter(|b| {
+        let mut above = masks_folder.iter().flat_map(PrimPath::self_and_ancestors);
+        !above.any(|p| b.changed.whole.contains(p))
+    });
+    let masks = compile_masks(stage, child_prims(l::MASKS), along.as_ref(), masks_before);
     let compile_effect = |ep: PrimPath| {
         let ev = stage.prim(&ep)?;
         if !ev.is_a(&PrimType::EFFECT) {
@@ -1989,6 +1963,7 @@ fn compile_layer(
         auto_orient,
         transform,
         masks,
+        mask_along: along,
         effects,
         layer_styles,
         markers: compile_markers(
@@ -2206,6 +2181,96 @@ fn compile_generic(
     };
     prim.fixed = prim.fixed_form();
     Some(Arc::new(prim))
+}
+
+/// Compiles one mask prim at `mp`.
+fn compile_mask(
+    stage: &Stage,
+    mp: PrimPath,
+    along: Option<&PrimPath>,
+) -> Option<Arc<CompiledMask>> {
+    let mv = stage.prim(&mp)?;
+    if !mv.is_a(&PrimType::MASK) {
+        return None;
+    }
+    let mt = &PrimType::MASK;
+    let mty = Some(mt);
+    Some(Arc::new(CompiledMask {
+        name: mv
+            .value(schema::effect::NAME)
+            .and_then(Value::as_str)
+            .unwrap_or(mv.name())
+            .to_owned(),
+        mode: match along == Some(&mp) {
+            true => "none".into(),
+            false => setting_str(&mv, mt, mk::MODE).unwrap_or_else(|| "add".into()),
+        },
+        inverted: setting_bool(&mv, mt, mk::INVERTED),
+        shape: Prop::read(
+            &mv,
+            mty,
+            mk::PATH,
+            Value::Bezier(BezierPath::default().into()),
+        ),
+        feather: Prop::read(&mv, mty, mk::FEATHER, Value::Vec2([0.0; 2])),
+        opacity: Prop::read(&mv, mty, mk::OPACITY, Value::Float(100.0)),
+        expansion: Prop::read(&mv, mty, mk::EXPANSION, Value::Float(0.0)),
+        linear_falloff: setting_str(&mv, mt, "feather_falloff").as_deref() == Some("linear"),
+        motion_blur: match setting_str(&mv, mt, "motion_blur").as_deref() {
+            Some("on") => crate::evaluated::MaskMotionBlur::On,
+            Some("off") => crate::evaluated::MaskMotionBlur::Off,
+            _ => crate::evaluated::MaskMotionBlur::SameAsLayer,
+        },
+        path: mp,
+    }))
+}
+
+/// The masks at `paths`, reusing unchanged `Arc<CompiledMask>` entries from `before`.
+fn compile_masks(
+    stage: &Stage,
+    paths: Vec<PrimPath>,
+    along: Option<&PrimPath>,
+    before: Option<&Before<'_>>,
+) -> Vec<Arc<CompiledMask>> {
+    let Some(before) = before else {
+        return paths
+            .into_iter()
+            .filter_map(|mp| compile_mask(stage, mp, along))
+            .collect();
+    };
+    let known = before.masks.as_slice();
+    let prev_along = before.mask_along.as_ref();
+    let changed = &before.changed;
+    let reusable = |mp: &PrimPath| {
+        !changed.holds.contains(mp.as_str())
+            && (prev_along == along || (prev_along != Some(mp) && along != Some(mp)))
+    };
+    if known.iter().map(|m| &m.path).eq(&paths) {
+        return known
+            .iter()
+            .zip(paths)
+            .filter_map(|(prev, mp)| {
+                if reusable(&mp) {
+                    Some(prev.clone())
+                } else {
+                    compile_mask(stage, mp, along)
+                }
+            })
+            .collect();
+    }
+    let by_path: FxHashMap<&PrimPath, &Arc<CompiledMask>> =
+        known.iter().map(|m| (&m.path, m)).collect();
+    paths
+        .into_iter()
+        .filter_map(|mp| {
+            if reusable(&mp)
+                && let Some(prev) = by_path.get(&mp)
+            {
+                return Some((*prev).clone());
+            }
+            compile_mask(stage, mp, along)
+        })
+        .collect()
 }
 
 /// The prims at `paths` ([`compile_generic`]).
@@ -5365,5 +5430,177 @@ mod sharing {
         };
         let event = set(&mut stage, "/c/layers/b", "transform:rotation", expression);
         assert!(!same(&compiled(&stage, Some(&event))));
+    }
+
+    /// Recompiling a layer preserves untouched `Arc<CompiledMask>`s while
+    /// recompiling masks whose attributes, membership, order, or text-path
+    /// binding changed.
+    #[test]
+    fn unchanged_masks_are_preserved_across_layer_recompilation() {
+        let mut stage = Stage::new();
+        let author = AuthorId::new("user:test").unwrap();
+        let bez = |x: f64| {
+            Value::Bezier(Arc::new(BezierPath {
+                vertices: vec![[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0]],
+                in_tangents: vec![[0.0; 2]; 3],
+                out_tangents: vec![[0.0; 2]; 3],
+                closed: true,
+                feather: Vec::new(),
+            }))
+        };
+        stage
+            .transact(&author, "build", |tx| {
+                for (path, kind) in [
+                    ("/c", PrimType::COMP),
+                    ("/c/layers", PrimType::FOLDER),
+                    ("/c/layers/a", PrimType::LAYER),
+                    ("/c/layers/a/masks", PrimType::FOLDER),
+                    ("/c/layers/a/masks/m1", PrimType::MASK),
+                    ("/c/layers/a/masks/m2", PrimType::MASK),
+                    ("/c/layers/a/masks/m3", PrimType::MASK),
+                ] {
+                    tx.apply(Op::CreatePrim {
+                        path: PrimPath::new(path)?,
+                        specifier: Default::default(),
+                        prim_type: Some(kind),
+                        index: None,
+                    })?;
+                }
+                for (name, x) in [("m1", 1.0), ("m2", 2.0), ("m3", 3.0)] {
+                    tx.apply(Op::SetValue {
+                        path: PrimPath::new(&format!("/c/layers/a/masks/{name}"))?,
+                        attr: "path".into(),
+                        value: Some(bez(x)),
+                    })?;
+                }
+                Ok::<_, bae_model::ModelError>(())
+            })
+            .unwrap();
+
+        let comp = PrimPath::new("/c").unwrap();
+        let mut eval = Evaluator::new();
+        let masks_of = |eval: &mut Evaluator, stage: &Stage| -> Vec<Arc<CompiledMask>> {
+            eval.compiled(stage, &comp).unwrap().layers[0].masks.clone()
+        };
+
+        let first = masks_of(&mut eval, &stage);
+        assert_eq!(first.len(), 3);
+
+        // Editing m2's path recompiles only m2; m1 and m3 share their Arcs.
+        let ev = set(
+            &mut stage,
+            "/c/layers/a/masks/m2",
+            "path",
+            bae_model::AttrSpec::with_value(bez(20.0)),
+        );
+        eval.invalidate(&ev);
+        let second = masks_of(&mut eval, &stage);
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert!(!Arc::ptr_eq(&first[1], &second[1]));
+        assert!(Arc::ptr_eq(&first[2], &second[2]));
+
+        // Editing an unrelated layer property preserves all masks.
+        let ev = set(
+            &mut stage,
+            "/c/layers/a",
+            "transform:rotation",
+            bae_model::AttrSpec::with_value(Value::Float(15.0)),
+        );
+        eval.invalidate(&ev);
+        let third = masks_of(&mut eval, &stage);
+        for (a, b) in second.iter().zip(&third) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+
+        // Creating a 4th mask preserves m1, m2, m3.
+        let (_, ev) = stage
+            .transact(&author, "add m4", |tx| {
+                tx.apply(Op::CreatePrim {
+                    path: PrimPath::new("/c/layers/a/masks/m4")?,
+                    specifier: Default::default(),
+                    prim_type: Some(PrimType::MASK),
+                    index: None,
+                })
+            })
+            .unwrap();
+        eval.invalidate(&ev);
+        let fourth = masks_of(&mut eval, &stage);
+        assert_eq!(fourth.len(), 4);
+        for i in 0..3 {
+            assert!(Arc::ptr_eq(&third[i], &fourth[i]));
+        }
+
+        // Deleting m2 preserves m1, m3, m4.
+        let (_, ev) = stage
+            .transact(&author, "del m2", |tx| {
+                tx.apply(Op::DeletePrim {
+                    path: PrimPath::new("/c/layers/a/masks/m2")?,
+                })
+            })
+            .unwrap();
+        eval.invalidate(&ev);
+        let fifth = masks_of(&mut eval, &stage);
+        assert_eq!(
+            fifth.iter().map(|m| m.path.name()).collect::<Vec<_>>(),
+            ["m1", "m3", "m4"]
+        );
+        assert!(Arc::ptr_eq(&fourth[0], &fifth[0]));
+        assert!(Arc::ptr_eq(&fourth[2], &fifth[1]));
+        assert!(Arc::ptr_eq(&fourth[3], &fifth[2]));
+
+        // Reordering m4 to index 0 keeps m1 and m3 shared in their new positions.
+        let (_, ev) = stage
+            .transact(&author, "reorder m4", |tx| {
+                tx.apply(Op::MovePrim {
+                    from: PrimPath::new("/c/layers/a/masks/m4")?,
+                    to: PrimPath::new("/c/layers/a/masks/m4")?,
+                    index: Some(0),
+                })
+            })
+            .unwrap();
+        eval.invalidate(&ev);
+        let sixth = masks_of(&mut eval, &stage);
+        assert_eq!(
+            sixth.iter().map(|m| m.path.name()).collect::<Vec<_>>(),
+            ["m4", "m1", "m3"]
+        );
+        assert!(Arc::ptr_eq(&fifth[0], &sixth[1]));
+        assert!(Arc::ptr_eq(&fifth[1], &sixth[2]));
+
+        // Changing a legacy text layer's `text:path` updates only affected masks'
+        // mode while preserving untouched masks.
+        let (_, ev) = stage
+            .transact(&author, "text path m1", |tx| {
+                tx.apply(Op::SetValue {
+                    path: PrimPath::new("/c/layers/a")?,
+                    attr: "kind".into(),
+                    value: Some(Value::Enum("text".into())),
+                })?;
+                tx.apply(Op::SetValue {
+                    path: PrimPath::new("/c/layers/a")?,
+                    attr: "text:path".into(),
+                    value: Some(Value::PrimRef(PrimPath::new("/c/layers/a/masks/m1")?)),
+                })
+            })
+            .unwrap();
+        eval.invalidate(&ev);
+        let seventh = masks_of(&mut eval, &stage);
+        assert!(Arc::ptr_eq(&sixth[0], &seventh[0]));
+        assert_eq!(seventh[1].mode, "none");
+        assert!(Arc::ptr_eq(&sixth[2], &seventh[2]));
+
+        let ev = set(
+            &mut stage,
+            "/c/layers/a",
+            "text:path",
+            bae_model::AttrSpec::with_value(Value::PrimRef(
+                PrimPath::new("/c/layers/a/masks/m3").unwrap(),
+            )),
+        );
+        eval.invalidate(&ev);
+        let eighth = masks_of(&mut eval, &stage);
+        assert!(Arc::ptr_eq(&seventh[0], &eighth[0]));
+        assert_eq!(eighth[1].mode, "add");
+        assert_eq!(eighth[2].mode, "none");
     }
 }

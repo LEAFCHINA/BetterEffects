@@ -48,6 +48,9 @@ bae-update.workspace = true
 bae-sync = { workspace = true, features = ["hub"] }
 # Window > Version History, File > Save Version...
 bae-ui-collab.workspace = true
+# Raid/collab presence, pings, ready checks, pins, quests, and plugin checkup.
+bae-raid.workspace = true
+bae-raid-ui.workspace = true
 bae-interop-ae.workspace = true
 bae-text = { workspace = true, features = ["render"] }
 # Illustrator / PDF footage drawn as vectors.

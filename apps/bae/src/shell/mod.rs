@@ -265,6 +265,7 @@ impl AppModule for ShellModule {
         app.insert_resource(bae_ui::ProjectReadOnly::default());
         let badge: Arc<dyn bae_ui::ToolbarBadge> = Arc::new(crate::collab::Badge);
         app.insert_resource(badge);
+        crate::raid::RaidDriver::register(app);
     }
 
     fn finish(&self, app: &mut AppBuilder) {
@@ -986,6 +987,7 @@ pub fn run(mut app: App, global: &GlobalOptions, prefs: Arc<bae_prefs::PrefsStor
         solo_on_network: false,
         agent_pointers: crate::collab::AgentPointers::default(),
         editing_told: crate::collab::EditingTold::default(),
+        raid: crate::raid::RaidDriver::default(),
         editing_notice_at: None,
         lower_level_offered: false,
         styles_lack_told: false,
@@ -1255,6 +1257,8 @@ struct Shell {
     agent_pointers: crate::collab::AgentPointers,
     /// Whom this user was told they are editing the same property as.
     editing_told: crate::collab::EditingTold,
+    /// Raid collaboration driver (wire presence, records, plugin checkup, notices).
+    raid: crate::raid::RaidDriver,
     /// When the notice became “… is editing …”: a change right after it
     /// (the drag that started it ending) does not clear it.
     editing_notice_at: Option<Instant>,
@@ -1984,6 +1988,12 @@ impl Shell {
             ids::SHOW_PANEL => {
                 self.set_notice(String::new());
                 if let Some(panel) = inv.params["panel"].as_str() {
+                    if panel == "collaborators"
+                        && let Some(tab) = inv.params["raid_tab"].as_u64()
+                        && let Some(raid_ui) = self.app.resource::<bae_raid_ui::RaidUi>()
+                    {
+                        raid_ui.set_active_tab(tab as usize);
+                    }
                     self.workspace.show_panel(panel);
                 }
             }
@@ -2589,6 +2599,7 @@ impl Shell {
     fn forget_presence(&mut self) {
         self.presence_sent = None;
         self.presence_due = None;
+        self.raid.on_presence_reset();
     }
 
     /// Links that finished closing in the background, saves that left the
@@ -2744,6 +2755,9 @@ impl Shell {
             crate::collab::publish_retention(&self.document, self.app.resources(), false);
             self.request_redraw();
         }
+        if self.raid.sync_records_if_changed(&self.app, &self.document) {
+            self.request_redraw();
+        }
         if outcome.presence_changed || outcome.status_changed {
             self.publish_collaborators();
         }
@@ -2856,6 +2870,9 @@ impl Shell {
             chosen
         };
         let now = Instant::now();
+        let now_ms = crate::raid::unix_now_ms();
+        let raid_wire = self.raid.local_wire_value(&self.app, now_ms);
+        let force_plugins = self.raid.should_broadcast_plugins(now_ms);
         let presence = crate::collab::local_presence(
             self.document.author(),
             &name,
@@ -2865,6 +2882,7 @@ impl Shell {
             self.document.edited(crate::collab::EDITING_NOW),
             self.workspace.focused_kind(),
             self.workspace.active_workspace(),
+            raid_wire,
         );
         let share_pointer = self.prefs.current().bool(bae_prefs::keys::SHARE_POINTER);
         let presence = bae_sync::PresenceState {
@@ -2909,34 +2927,57 @@ impl Shell {
         } else {
             POINTER_STEP_FOLDER
         };
-        match crate::collab::presence_step_with_pointer(
+        let step = crate::collab::presence_step_with_pointer(
             self.presence_sent.as_ref(),
             &presence,
             now,
             PRESENCE_TIME_STEP,
             pointer_step,
-        ) {
-            crate::collab::PresenceStep::Send => {}
-            // Also a playhead back where it was sent: nothing is due any
-            // more (the event loop would wake for it forever, #737 G).
-            crate::collab::PresenceStep::Keep => {
-                self.presence_due = None;
-                return;
-            }
-            crate::collab::PresenceStep::Hold(at) => {
-                self.presence_due = Some(at);
-                return;
+        );
+        if !force_plugins {
+            match step {
+                crate::collab::PresenceStep::Send => {}
+                // Also a playhead back where it was sent: nothing is due any
+                // more (the event loop would wake for it forever, #737 G).
+                crate::collab::PresenceStep::Keep => {
+                    self.presence_due = None;
+                    return;
+                }
+                crate::collab::PresenceStep::Hold(at) => {
+                    self.presence_due = Some(at);
+                    return;
+                }
             }
         }
+        let mut outbound = presence.clone();
+        self.raid
+            .finalize_outbound_wire(&self.app, &mut outbound.extra, now_ms, force_plugins);
         if let Some(connection) = self.document.sharing_mut().and_then(|s| s.connection_mut()) {
-            connection.set_presence(presence.clone());
+            connection.set_presence(outbound);
         }
         self.presence_sent = Some((presence, now));
         self.presence_due = None;
     }
 
+    /// Drive raid collaboration state (solo and shared).
+    fn pump_raid(&mut self) {
+        let (invocations, redraw) = self.raid.pump(
+            &self.app,
+            &mut self.document,
+            &self.workspace,
+            self.collab_client.as_ref(),
+            &self.prefs,
+        );
+        if !invocations.is_empty() {
+            self.pending.extend(invocations);
+        }
+        if redraw {
+            self.request_redraw();
+        }
+    }
+
     /// The others, for the panels' marks and Window ▸ Collaborators.
-    fn publish_collaborators(&self) {
+    fn publish_collaborators(&mut self) {
         let Some(collaborators) = self.app.resource::<bae_ui::presence::Collaborators>() else {
             return;
         };
@@ -2946,6 +2987,13 @@ impl Shell {
             .and_then(|s| s.connection())
             .map(bae_sync::Connection::presence)
             .unwrap_or_default();
+        let raid_notices = self.raid.ingest_remote_peers(
+            &peers,
+            &self.app,
+            self.document.stage(),
+            self.collab_client.as_ref(),
+            self.document.author().as_str(),
+        );
         let versions = self.document.versions().lock();
         if let Some(s) = self.app.resource::<bae_ui_motion::SharedSession>() {
             let samples = peers
@@ -2978,6 +3026,10 @@ impl Shell {
                 .collect(),
         );
         drop(versions);
+        if !raid_notices.is_empty() {
+            self.pending.extend(raid_notices);
+            self.request_redraw();
+        }
         self.publish_names();
     }
 
@@ -4090,6 +4142,12 @@ impl Shell {
                     window.request_redraw();
                 }
             }
+        }
+        drop(floats);
+        // `ReleaseCapture` synchronously dispatches `WM_CAPTURECHANGED`, so release the borrow first.
+        #[cfg(windows)]
+        if matches!(event, WindowEvent::Focused(false)) {
+            dialogs::release_capture(&window);
         }
     }
 
@@ -6699,6 +6757,17 @@ impl ApplicationHandler<UserEvent> for Shell {
                 | WindowEvent::CursorMoved { .. }
         ) {
             self.document.note_activity();
+            self.raid.note_user_input();
+        } else if matches!(
+            event,
+            WindowEvent::Touch(_)
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::PanGesture { .. }
+                | WindowEvent::RotationGesture { .. }
+                | WindowEvent::DoubleTapGesture { .. }
+                | WindowEvent::Ime(winit::event::Ime::Preedit(..) | winit::event::Ime::Commit(..))
+        ) {
+            self.raid.note_user_input();
         }
         if matches!(
             event,
@@ -6711,6 +6780,11 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::MouseInput { state, .. } => {
                 self.dragging = state.is_pressed();
                 bae_gpu::warm_up::note_input();
+            }
+            WindowEvent::Focused(false)
+                if self.pressed_in.is_none() || self.pressed_in == Some(id) =>
+            {
+                self.dragging = false;
             }
             WindowEvent::CursorMoved { .. } if !self.dragging => {}
             WindowEvent::KeyboardInput { .. }
@@ -6822,6 +6896,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::Focused(true) => {
                 self.workspace.window_focused();
                 view.window.request_redraw();
+            }
+            WindowEvent::Focused(false) => {
+                #[cfg(windows)]
+                dialogs::release_capture(&view.window);
             }
             _ => {}
         }
@@ -7119,6 +7197,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.floats.borrow_mut().set_above(active);
         }
         self.step_agent_pointers();
+        self.pump_raid();
         self.pump_sync();
         self.show_native_menu();
         #[cfg(any(target_os = "macos", windows))]

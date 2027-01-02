@@ -1465,6 +1465,7 @@ impl Workspace {
                 let escape = collaborators.following().is_some()
                     && ui.memory(|m| m.focused().is_none())
                     && !egui::Popup::is_any_open(ui.ctx())
+                    && !bae_raid_ui::wants_escape(resources)
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 bae_ui_motion::presence::follow(session, doc.stage(), collaborators, escape);
             }

@@ -4,9 +4,11 @@
 //! (AE: Switch to 3D View A) and Shift+F10 (the Default workspace) never work
 //! as shortcuts. AE treats F10 as an ordinary key. The event loop's message
 //! hook rewrites F10 pressed without Alt into a plain key message before winit
-//! sees it. Alt released after a wheel gesture must also reach the UI without
-//! entering the menu loop. A bare Alt and menu mnemonics keep their native behavior,
-//! but for a letter that is a shortcut with Alt ([`follow`]).
+//! sees it. It also rewrites `WM_SYSKEYUP` for `VK_MENU` to `WM_KEYUP` so
+//! releasing bare Alt (or Alt after a wheel/drag gesture) never enters Win32's
+//! modal `SC_KEYMENU` menu loop and freezes the canvas, while `Alt+F4` and
+//! `Alt+letter` `WM_SYSCHAR` mnemonics keep their native behavior (except
+//! letters bound as shortcuts with Alt, see [`follow`]).
 
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -20,8 +22,6 @@ const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSCHAR: u32 = 0x0106;
-const WM_MOUSEWHEEL: u32 = 0x020A;
-const WM_MOUSEHWHEEL: u32 = 0x020E;
 const VK_MENU: usize = 0x12;
 const VK_F10: usize = 0x79;
 /// `lParam` bit 29 of a key message: Alt is held.
@@ -88,28 +88,20 @@ fn shortcut(message: u32, wparam: usize, lparam: isize, with_alt: u64) -> Option
     is.then_some(WM_CHAR)
 }
 
-/// Whether the current Alt press has been used for scrolling in this window.
-#[derive(Default)]
-struct AltWheel {
-    window: Option<usize>,
-    turned: bool,
-}
+/// Suppresses `DefWindowProc`'s bare-Alt `SC_KEYMENU` modal menu-bar loop.
+///
+/// Releasing `VK_MENU` as `WM_SYSKEYUP` makes Windows enter modal menu focus,
+/// freezing canvas redraws, notices, and middle-drag panning until Alt is
+/// pressed again or another control is clicked. Rewriting `WM_SYSKEYUP` for
+/// `VK_MENU` to `WM_KEYUP` avoids that freeze while leaving `WM_SYSKEYDOWN`
+/// (`Alt+F4`, `Alt+Tab`) and `WM_SYSCHAR` (`Alt+F` / `Alt+E` mnemonics while
+/// Alt is held) untouched.
+struct AltWheel;
 
 impl AltWheel {
-    fn translate(&mut self, window: usize, message: u32, key: usize, lparam: isize) -> Option<u32> {
-        match message {
-            WM_SYSKEYDOWN | WM_KEYDOWN if key == VK_MENU && lparam & (1 << 30) == 0 => {
-                self.window = Some(window);
-                self.turned = false;
-            }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.window == Some(window) => self.turned = true,
-            WM_SYSKEYUP | WM_KEYUP if key == VK_MENU => {
-                let used = self.window.take() == Some(window) && self.turned;
-                if used && message == WM_SYSKEYUP {
-                    return Some(WM_KEYUP);
-                }
-            }
-            _ => {}
+    fn translate(message: u32, key: usize, lparam: isize) -> Option<u32> {
+        if message == WM_SYSKEYUP && key == VK_MENU {
+            return Some(WM_KEYUP);
         }
         plain(message, key, lparam)
             .or_else(|| shortcut(message, key, lparam, WITH_ALT.load(Ordering::Relaxed)))
@@ -142,13 +134,12 @@ fn note_button(hwnd: usize, message: u32, lparam: isize) {
 
 #[cfg(windows)]
 pub fn hook() -> impl FnMut(*const c_void) -> bool {
-    let mut alt = AltWheel::default();
     move |msg| {
         // SAFETY: winit passes the mutable MSG it is about to dispatch. Its leading
         // fields match MsgHead; only the message type is changed, during this call.
         let m = unsafe { &mut *msg.cast::<MsgHead>().cast_mut() };
         note_button(m.hwnd as usize, m.message, m.lparam);
-        if let Some(message) = alt.translate(m.hwnd as usize, m.message, m.wparam, m.lparam) {
+        if let Some(message) = AltWheel::translate(m.message, m.wparam, m.lparam) {
             m.message = message;
         }
         false
@@ -282,15 +273,72 @@ mod tests {
     }
 
     #[test]
-    fn alt_wheel_releases_to_the_editor_and_the_next_bare_alt_opens_the_menu() {
-        let mut alt = AltWheel::default();
-        assert_eq!(alt.translate(1, WM_SYSKEYDOWN, VK_MENU, 0), None);
-        assert_eq!(alt.translate(1, WM_MOUSEWHEEL, 0, 0), None);
-        assert_eq!(alt.translate(1, WM_SYSKEYDOWN, VK_MENU, 1 << 30), None);
-        assert_eq!(alt.translate(1, WM_SYSKEYUP, VK_MENU, 0), Some(WM_KEYUP));
-        assert_eq!(alt.translate(1, WM_SYSKEYDOWN, VK_MENU, 0), None);
-        assert_eq!(alt.translate(2, WM_MOUSEWHEEL, 0, 0), None);
-        assert_eq!(alt.translate(1, WM_SYSKEYUP, VK_MENU, 0), None);
+    fn alt_release_always_rewrites_syskeyup_while_alt_down_and_mnemonics_stay_native() {
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_LBUTTONUP: u32 = 0x0202;
+        const WM_LBUTTONDBLCLK: u32 = 0x0203;
+        const WM_RBUTTONDOWN: u32 = 0x0204;
+        const WM_RBUTTONUP: u32 = 0x0205;
+        const WM_RBUTTONDBLCLK: u32 = 0x0206;
+        const WM_MBUTTONDOWN: u32 = 0x0207;
+        const WM_MBUTTONUP: u32 = 0x0208;
+        const WM_MBUTTONDBLCLK: u32 = 0x0209;
+        const WM_MOUSEWHEEL: u32 = 0x020A;
+        const WM_MOUSEHWHEEL: u32 = 0x020E;
+        const VK_F4: usize = 0x73;
+
+        // Bare Alt tap (including repeated presses) must never enter SC_KEYMENU.
+        for _ in 0..3 {
+            assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_MENU, 0), None);
+            assert_eq!(AltWheel::translate(WM_SYSKEYUP, VK_MENU, 0), Some(WM_KEYUP));
+        }
+
+        // Alt + wheel (same window or across windows) releases as WM_KEYUP.
+        assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_MENU, 0), None);
+        assert_eq!(AltWheel::translate(WM_MOUSEWHEEL, 0, 0), None);
+        assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_MENU, 1 << 30), None);
+        assert_eq!(AltWheel::translate(WM_SYSKEYUP, VK_MENU, 0), Some(WM_KEYUP));
+
+        assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_MENU, 0), None);
+        assert_eq!(AltWheel::translate(WM_MOUSEHWHEEL, 0, 0), None);
+        assert_eq!(AltWheel::translate(WM_SYSKEYUP, VK_MENU, 0), Some(WM_KEYUP));
+
+        // Alt + any mouse press/release/dblclk releases as WM_KEYUP.
+        for button_msg in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_LBUTTONDBLCLK,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_MBUTTONDBLCLK,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_RBUTTONDBLCLK,
+        ] {
+            assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_MENU, 0), None);
+            assert_eq!(AltWheel::translate(button_msg, 0, 0), None);
+            assert_eq!(
+                AltWheel::translate(WM_SYSKEYUP, VK_MENU, 0),
+                Some(WM_KEYUP),
+                "message {button_msg:#x}"
+            );
+        }
+
+        // Native Alt+F4 and non-shortcut Alt+letter mnemonics stay untouched.
+        assert_eq!(AltWheel::translate(WM_SYSKEYDOWN, VK_F4, ALT_HELD), None);
+        assert_eq!(
+            AltWheel::translate(WM_SYSCHAR, 'f' as usize, ALT_HELD),
+            None
+        );
+        assert_eq!(
+            AltWheel::translate(WM_SYSCHAR, 'e' as usize, ALT_HELD),
+            None
+        );
+        assert_eq!(
+            AltWheel::translate(WM_SYSKEYUP, VK_MENU, 1 << 30),
+            Some(WM_KEYUP)
+        );
+        assert_eq!(AltWheel::translate(WM_KEYUP, VK_MENU, 0), None);
     }
 
     #[test]

@@ -231,8 +231,8 @@ impl Evaluate {
         for event in events {
             self.eval.invalidate(event);
             bae_render::CompEvaluator::invalidate(&mut self.anim, event);
+            bae_render::CompEvaluator::invalidate(&mut self.engine.anim, event);
         }
-        self.engine.anim.clear_compiled();
         self.forget_samples();
     }
 

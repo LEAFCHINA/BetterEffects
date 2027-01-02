@@ -337,6 +337,7 @@ fn cadence(a: &mut Document, b: &mut Document, path: &PrimPath, pointer_ms: u64)
                 None,
                 None,
                 "motion",
+                None,
             );
             state.pointer = Some(bae_sync::PointerPos {
                 at: Some([i as f64, 0.]),

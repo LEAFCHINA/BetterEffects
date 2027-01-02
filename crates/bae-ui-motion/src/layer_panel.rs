@@ -580,7 +580,6 @@ impl Panel for LayerPanel {
             // Render in Masks view: the picture is cut out.
             if show_masks && panel.render {
                 one = with_masks(&one, comp.layer(&layer)?);
-                panel.masks.show_edit(&mut one);
             }
             if let Some(e) = matte.and_then(|i| one.layers[0].effects.get_mut(i)) {
                 panel.roto.view.apply(e);
@@ -631,10 +630,22 @@ impl Panel for LayerPanel {
                     g.blank();
                 }
             }
+            let source = cx
+                .stage
+                .prim(&evaluated.path)
+                .and_then(|l| l.value("source").and_then(|v| v.as_prim_ref()).cloned());
+            let aspect = self.display.aspect(cx.stage, source.as_ref());
+            let size = vec2(one.width as f32 * aspect, one.height as f32);
+            let (panning, picture) = self.navigate(ui, cx, area, size);
+            let (mut view, shown_mag) = self.view(area, size, ui.ctx().pixels_per_point());
+            mag = shown_mag;
+            view.aspect = aspect;
+            self.masks.follow(ui, &picture, cx, &session, &view);
+            if show_masks && self.render {
+                self.masks.show_edit(&mut one);
+            }
             // At Fit, do not shade millions of invisible pixels for each pointer sample.
             let step = if self.stroke.is_some() {
-                let size = vec2(one.width as f32, one.height as f32);
-                let (_, mag) = self.view(area, size, ui.ctx().pixels_per_point());
                 (1. / mag).floor().clamp(1., 8.) as u32
             } else {
                 1
@@ -653,16 +664,15 @@ impl Panel for LayerPanel {
             let Some(evaluated) = comp.layer(&layer) else {
                 return;
             };
-            let source = cx
-                .stage
-                .prim(&evaluated.path)
-                .and_then(|l| l.value("source").and_then(|v| v.as_prim_ref()).cloned());
-            let aspect = self.display.aspect(cx.stage, source.as_ref());
-            let size = vec2(one.width as f32 * aspect, one.height as f32);
-            let (panning, picture) = self.navigate(ui, cx, area, size);
-            let (mut view, shown_mag) = self.view(area, size, ui.ctx().pixels_per_point());
-            mag = shown_mag;
-            view.aspect = aspect;
+            if late {
+                let size = vec2(one.width as f32 * aspect, one.height as f32);
+                (view, mag) = self.view(area, size, ui.ctx().pixels_per_point());
+                view.aspect = aspect;
+                self.masks.follow(ui, &picture, cx, &session, &view);
+                if show_masks && self.render {
+                    self.masks.show_edit(&mut one);
+                }
+            }
             if !panning && roto_tool {
                 let tool = crate::tools::shared(cx.resources);
                 self.roto
@@ -686,6 +696,7 @@ impl Panel for LayerPanel {
             session.lock().drew_layer(&info.path, at, ready);
             let frame = render::comp_rect(&view, one.width, one.height);
             let clip = ui.painter_at(area);
+            let mask_slot = (self.show == Show::Masks).then(|| clip.add(egui::Shape::Noop));
             crate::viewer::guides::paint_overlays(
                 cx.resources,
                 &clip,
@@ -751,6 +762,7 @@ impl Panel for LayerPanel {
             }
             let makes = tool.is_shape() || tool.is_pen();
             self.masked = None;
+            let mut editing = None;
             if (show_masks || makes)
                 && !panning
                 && !guide_busy
@@ -764,13 +776,32 @@ impl Panel for LayerPanel {
             {
                 let mut masked = with_masks(&plain, evaluated);
                 self.masks.show_edit(&mut masked);
-                (self.masks).frame(
+                editing = Some(self.masks.frame(
                     ui, &picture, cx, &session, &info, &masked, &view, &layer, tool,
-                );
+                ));
                 if makes && self.masks.busy() {
                     self.show = Show::Masks;
                 }
                 self.masked = Some((masked, view, mag));
+            }
+            if let Some(slot) = mask_slot {
+                let to_panel = crate::viewer::mask_matrix(&one, &one.layers[0], None);
+                let mut edited = with_masks(&one, evaluated);
+                self.masks.show_edit(&mut edited);
+                let mut outlines = Vec::new();
+                for m in &edited.layers[0].masks {
+                    if editing.is_some_and(|t| self.masks.paints_outline(t, &m.path))
+                        && crate::masks::shown(cx.stage, &layer, &m.path)
+                        && !crate::masks::locked(cx.stage, &m.path)
+                    {
+                        continue;
+                    }
+                    let stroke = Stroke::new(1.0, crate::viewer::mask_color(cx.stage, &m.path));
+                    outlines.extend(crate::viewer::path_shapes(
+                        &m.shape, &to_panel, &view, stroke,
+                    ));
+                }
+                clip.set(slot, egui::Shape::Vec(outlines));
             }
         }
         self.liquify.update(ui, cx, &session);
@@ -1061,7 +1092,7 @@ impl LayerPanel {
         image
     }
 
-    /// The layer's picture, fitted in `area`, and the masks in Masks view.
+    /// The layer's picture, fitted in `area`.
     #[allow(clippy::too_many_arguments)]
     fn picture(
         &mut self,
@@ -1163,17 +1194,6 @@ impl LayerPanel {
                 }
             },
         );
-        if self.show == Show::Masks {
-            let to_panel = crate::viewer::mask_matrix(one, &one.layers[0], None);
-            let mut edited = with_masks(one, layer);
-            self.masks.show_edit(&mut edited);
-            for m in &edited.layers[0].masks {
-                let stroke = Stroke::new(1.0, crate::viewer::mask_color(cx.stage, &m.path));
-                painter.extend(crate::viewer::path_shapes(
-                    &m.shape, &to_panel, view, stroke,
-                ));
-            }
-        }
     }
 
     /// The Puppet tools on the shown layer: its pins in effect space (the

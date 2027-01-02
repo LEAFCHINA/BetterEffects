@@ -1068,6 +1068,146 @@ fn commands_of_one_undo_group_are_one_step() {
     assert_eq!(stage.undo_label(&a).map(str::to_owned), before);
 }
 
+/// Many transactions in one undo group merge in linear time, preserve exact
+/// LIFO undo/redo ordering across creates, overwrites and renames, and share
+/// one Loro commit in the oplog.
+#[test]
+fn undo_group_merges_many_txs_in_order_and_batches_loro_commits() {
+    use bae_model::{Specifier, UndoGroup};
+    let reg = CommandRegistry::with_builtins();
+    let mut stage = base_stage(&reg);
+    let a = author("user:a");
+    let root = SublayerId::root();
+    let title = p("/comps/main/layers/title");
+    let before_vv = stage.sublayer(&root).unwrap().version();
+    let group = UndoGroup::new();
+
+    // First tx creates masks container and starts a sequence of overwrites.
+    stage
+        .transact(&a, "Export Masks", |tx| {
+            tx.join_undo_group(group);
+            tx.apply(Op::CreatePrim {
+                path: title.child("masks")?,
+                specifier: Specifier::Def,
+                prim_type: Some(PrimType::FOLDER),
+                index: None,
+            })?;
+            tx.apply(Op::SetValue {
+                path: title.clone(),
+                attr: "name".into(),
+                value: Some(Value::String("First".into())),
+            })?;
+            tx.apply(Op::SetValue {
+                path: title.clone(),
+                attr: "opacity".into(),
+                value: Some(Value::Float(1.0)),
+            })
+        })
+        .unwrap();
+
+    // Many subsequent transactions in the same group with different default
+    // labels and targets must all merge into the same Loro change and undo step.
+    for i in 0..100 {
+        let mask = p(&format!("/comps/main/layers/title/masks/m{i}"));
+        stage
+            .transact(&a, &format!("Step {i}"), |tx| {
+                tx.join_undo_group(group);
+                tx.apply(Op::CreatePrim {
+                    path: mask.clone(),
+                    specifier: Specifier::Def,
+                    prim_type: Some(PrimType::MASK),
+                    index: None,
+                })?;
+                tx.apply(Op::SetValue {
+                    path: mask,
+                    attr: "opacity".into(),
+                    value: Some(Value::Float(f64::from(i))),
+                })?;
+                tx.apply(Op::SetValue {
+                    path: title.clone(),
+                    attr: "opacity".into(),
+                    value: Some(Value::Float(f64::from(i + 2))),
+                })
+            })
+            .unwrap();
+    }
+
+    // Final rename in the same group.
+    stage
+        .transact(&a, "Final Rename", |tx| {
+            tx.join_undo_group(group);
+            tx.apply(Op::SetValue {
+                path: title.clone(),
+                attr: "name".into(),
+                value: Some(Value::String("Second".into())),
+            })
+        })
+        .unwrap();
+
+    assert_eq!(stage.undo_label(&a), Some("Export Masks"));
+    assert_eq!(title_opacity(&stage), Some(101.0));
+    assert_eq!(
+        stage
+            .prim(&title)
+            .unwrap()
+            .value("name")
+            .and_then(Value::as_str),
+        Some("Second")
+    );
+    assert!(stage.has_prim(&p("/comps/main/layers/title/masks/m99")));
+
+    // All 102 transactions of the group merged into one Loro Change in the oplog.
+    {
+        let layer = stage.sublayer(&root).unwrap();
+        let doc = layer.doc();
+        let after_vv = layer.version();
+        let mut commits = 0usize;
+        for span in after_vv.sub_iter(&before_vv) {
+            let mut at = span.counter.start;
+            while at < span.counter.end {
+                let change = doc
+                    .get_change(bae_model::loro::ID::new(span.peer, at))
+                    .unwrap();
+                commits += 1;
+                at = change.id.counter + (change.len as i32).max(1);
+            }
+        }
+        assert_eq!(
+            commits, 1,
+            "all UndoGroup txs should merge into one Loro change"
+        );
+    }
+
+    // One undo reverts all 102 transactions in exact LIFO order.
+    stage.undo(&a).unwrap();
+    assert_eq!(title_opacity(&stage), Some(100.0));
+    assert_eq!(
+        stage
+            .prim(&title)
+            .unwrap()
+            .value("name")
+            .and_then(Value::as_str),
+        None
+    );
+    assert!(!stage.has_prim(&p("/comps/main/layers/title/masks")));
+
+    // One redo replays all 102 transactions in exact forward order.
+    stage.redo(&a).unwrap();
+    assert_eq!(title_opacity(&stage), Some(101.0));
+    assert_eq!(
+        stage
+            .prim(&title)
+            .unwrap()
+            .value("name")
+            .and_then(Value::as_str),
+        Some("Second")
+    );
+    assert_eq!(
+        float(&stage, "/comps/main/layers/title/masks/m99", "opacity"),
+        Some(99.0)
+    );
+}
+
 fn opacity(v: f64) -> serde_json::Value {
     json!({"path": "/comps/main/layers/title", "attr": "opacity", "value": {"type": "float", "value": v}})
 }

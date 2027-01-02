@@ -18,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bae_model::commands::{renamed, shown_name};
 use bae_model::loro::{
-    ContainerID, ContainerTrait, ExportMode, Frontiers, ID, LoroDoc, LoroMap, LoroMapValue,
-    LoroValue, TreeID, ValueOrContainer, VersionVector,
+    ContainerID, ContainerTrait, ExportMode, Frontiers, ID, LoroDoc, LoroError, LoroMap,
+    LoroMapValue, LoroValue, TreeID, ValueOrContainer, VersionVector,
 };
 use bae_model::{
     AE_ID, AttrName, AttrSpec, AuthorId, ColdCollect, CommandError, Edit, ModelError, Op, PrimPath,
@@ -480,6 +480,58 @@ impl History {
             .get_map(PLACEMENTS)
             .insert(id.as_str(), placement.json())?;
         self.commit(author, "sublayer.place");
+        Ok(true)
+    }
+
+    /// Read string entries from a root extension map without mutating or
+    /// committing the history document. Non-string values are ignored.
+    pub fn extension_map_entries(&self, map_name: &str) -> BTreeMap<String, String> {
+        let LoroValue::Map(m) = self.doc.get_map(map_name).get_value() else {
+            return BTreeMap::new();
+        };
+        m.iter()
+            .filter_map(|(key, value)| match value {
+                LoroValue::String(s) => Some((key.to_string(), s.to_string())),
+                _ => None,
+            })
+            .cold_map()
+    }
+
+    /// Mutate a root extension map outside the project undo stack.
+    ///
+    /// Contract: `f` must not mutate `map` before returning `Ok(false)` or
+    /// `Err(_)` (Loro writes directly to the open transaction). In debug builds,
+    /// a snapshot assertion enforces this invariant. Returning `Ok(true)`
+    /// commits the change with `author` and `label`; returning `Ok(false)` or
+    /// `Err(_)` skips the commit. Unknown root maps are preserved and synced
+    /// verbatim by `export_updates`, `import`, `export_snapshot`, and
+    /// `from_snapshot`.
+    pub fn edit_extension_map<F>(
+        &mut self,
+        map_name: &str,
+        author: &AuthorId,
+        label: &str,
+        f: F,
+    ) -> Result<bool, SyncError>
+    where
+        F: FnOnce(&LoroMap) -> Result<bool, LoroError>,
+    {
+        let map = self.doc.get_map(map_name);
+        #[cfg(debug_assertions)]
+        let before = map.get_value();
+        let res = f(&map);
+        #[cfg(debug_assertions)]
+        if !matches!(res, Ok(true)) {
+            debug_assert_eq!(
+                map.get_value(),
+                before,
+                "edit_extension_map({map_name}): closure mutated map before returning Ok(false) or Err"
+            );
+        }
+        if !res? {
+            return Ok(false);
+        }
+        self.commit(author, label);
         Ok(true)
     }
 
@@ -2876,5 +2928,133 @@ mod prepared_tests {
             bae_model::export_flattened_json(&stage),
             bae_model::export_flattened_json(&replayed)
         );
+    }
+}
+
+#[cfg(test)]
+mod extension_map_tests {
+    use super::*;
+
+    fn author(name: &str) -> AuthorId {
+        AuthorId::new(&format!("user:{name}")).unwrap()
+    }
+
+    #[test]
+    fn edit_and_read_extension_map_ignores_non_string_values() {
+        let mut h = History::new();
+        let alice = author("alice");
+        assert!(h.extension_map_entries("raid_records").is_empty());
+
+        let changed = h
+            .edit_extension_map("raid_records", &alice, "raid.write", |map| {
+                map.insert("r1", r#"{"kind":"pin"}"#)?;
+                map.insert("n", 42_i64)?;
+                map.insert("b", true)?;
+                map.insert_container("nested", LoroMap::new())?
+                    .insert("k", "v")?;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(changed);
+
+        let entries = h.extension_map_entries("raid_records");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries.get("r1").map(String::as_str),
+            Some(r#"{"kind":"pin"}"#)
+        );
+
+        let snap = h.export_snapshot().unwrap();
+        let restored = History::from_snapshot(&snap).unwrap();
+        assert_eq!(restored.extension_map_entries("raid_records"), entries);
+    }
+
+    #[test]
+    fn edit_extension_map_false_creates_no_commit_or_update() {
+        let mut h = History::new();
+        let alice = author("alice");
+        let before = h.version();
+
+        let changed = h
+            .edit_extension_map("raid_records", &alice, "raid.noop", |_map| Ok(false))
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(h.version(), before);
+        let delta = h.export_updates(&before).unwrap();
+
+        let mut peer = History::new();
+        let peer_before = peer.version();
+        peer.import(&delta).unwrap();
+        assert_eq!(peer.version(), peer_before);
+        assert!(peer.extension_map_entries("raid_records").is_empty());
+    }
+
+    #[test]
+    fn extension_map_merges_across_peers_without_affecting_history_apis() {
+        let root = SublayerId::root();
+        let stage = Stage::from_sublayers(vec![Sublayer::new(root)]).unwrap();
+        let alice = author("alice");
+        let bob = author("bob");
+
+        let mut a = History::new();
+        a.set_name(&alice, Some("Alice")).unwrap();
+        let cp = a
+            .create_checkpoint(&Line::Main, &stage, &alice, "v1", "baseline")
+            .unwrap();
+        let branch = a
+            .create_branch(
+                &alice,
+                "alt",
+                "",
+                &Line::Main,
+                Some(&cp.id),
+                &ProjectVersion::current(&stage),
+                stage.layer_stack(),
+            )
+            .unwrap();
+
+        let mut b = History::from_snapshot(&a.export_snapshot().unwrap()).unwrap();
+        let a_since = a.version();
+        let b_since = b.version();
+        b.set_name(&bob, Some("Bob")).unwrap();
+
+        assert!(
+            a.edit_extension_map("raid_records", &alice, "raid.pin", |map| {
+                map.insert("a1", "from-alice")?;
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert!(
+            b.edit_extension_map("raid_records", &bob, "raid.pin", |map| {
+                map.insert("b1", "from-bob")?;
+                Ok(true)
+            })
+            .unwrap()
+        );
+
+        let a_updates = a.export_updates(&a_since).unwrap();
+        let b_updates = b.export_updates(&b_since).unwrap();
+        a.import(&b_updates).unwrap();
+        b.import(&a_updates).unwrap();
+
+        let expected = BTreeMap::from([
+            ("a1".to_owned(), "from-alice".to_owned()),
+            ("b1".to_owned(), "from-bob".to_owned()),
+        ]);
+        assert_eq!(a.extension_map_entries("raid_records"), expected);
+        assert_eq!(b.extension_map_entries("raid_records"), expected);
+
+        for h in [&a, &b] {
+            let cps = h.checkpoints(&Line::Main);
+            assert_eq!(cps.len(), 1);
+            assert_eq!(cps[0].id, cp.id);
+            let branches = h.branches();
+            assert_eq!(branches.len(), 1);
+            assert_eq!(branches[0].id, branch.id);
+            let names = h.names();
+            assert_eq!(names.get(&alice).map(String::as_str), Some("Alice"));
+            assert_eq!(names.get(&bob).map(String::as_str), Some("Bob"));
+        }
     }
 }

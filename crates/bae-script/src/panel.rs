@@ -112,6 +112,7 @@ pub fn classify(id: &str) -> Option<Result<(), &'static str>> {
         | "shape.set_paint"
         | "shape.ungroup"
         | "solid.set_settings"
+        | "spline.set_points"
         | "text.add_selector"
         | "text.animate"
         | "text.convert_kind"
